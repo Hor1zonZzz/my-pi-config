@@ -252,10 +252,6 @@ interface BtwEntryData {
 	timestamp: number;
 }
 
-interface SessionManagerWithUsage {
-	appendUsage?: (kind: string, provider: string, model: string, usage: Usage, note?: string) => unknown;
-}
-
 type EmphasisModule = {
 	createPalette?: (theme: unknown, boldColor?: string) => unknown;
 	decorate?: (markdown: string, palette: unknown) => string;
@@ -468,14 +464,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						// Record token & cost usage into Pi's session stats (footer totals) without
 						// inflating the main conversation's context window percentage.
 						if (turn.usage) {
-							const sm = ctx.sessionManager as unknown as SessionManagerWithUsage;
-							if (typeof sm.appendUsage === "function") {
-								try {
-									sm.appendUsage(BTW_ENTRY_TYPE, currentModel.provider, currentModel.id, turn.usage, turn.question.slice(0, 80));
-								} catch {
-									// Ignore if sessionManager implementation rejects usage entry
-								}
-							}
+							pi.appendUsage({
+								kind: BTW_ENTRY_TYPE,
+								provider: currentModel.provider,
+								model: currentModel.id,
+								usage: turn.usage,
+								note: turn.question.slice(0, 80),
+							});
 						}
 					},
 					onClear: () => {

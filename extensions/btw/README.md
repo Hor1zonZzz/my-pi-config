@@ -8,7 +8,7 @@ Claude Code-style `/btw` side-question panel for Pi.
 - **Zero main-context pollution**: Reads the current session context read-only (reusing the active prompt cache prefix) so `/btw` turns are never sent to the main conversation LLM.
 - **Session history & token accounting**:
   - Persists every completed `/btw` Q&A turn into the session `.jsonl` via `pi.appendEntry("btw", ...)`.
-  - Records token & cost usage into Pi's session stats via `sessionManager.appendUsage("btw", ...)` so the status bar totals include `/btw` usage without inflating the main context window percentage.
+  - Records token & cost usage into Pi's session stats via `pi.appendUsage({ kind: "btw", ... })` (Pi 1.8+) so the status bar totals include `/btw` usage without inflating the main context window percentage.
   - Run bare `/btw` (without arguments) to review this session's previous `/btw` turns and continue asking follow-ups.
 - **Multi-turn follow-ups**: Type directly in the panel's `>` input box and press `Enter` to ask follow-up questions.
 - **pi-emphasis integration**: Automatically applies `pi-emphasis` pill/label rendering when installed.

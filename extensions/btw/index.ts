@@ -29,7 +29,7 @@ const BTW_INSTRUCTION =
 const BTW_TOOL_DISABLED_SECTION =
 	"No tools are available in /btw side-question mode. Do NOT call or attempt to call any tools. Answer directly and concisely in plain text/Markdown using only the conversation context.";
 
-const STRIPPED_SYSTEM_SECTIONS = new Set(["tools", "docs", "skills", "mcp_servers"]);
+const STRIPPED_SYSTEM_SECTIONS = new Set(["tools", "docs", "skills", "mcp_servers", "codemode"]);
 
 /**
  * Strip tool definitions/skills from the system message and flatten toolCall / toolResult /

@@ -526,3 +526,60 @@ test("wait with interruptImmediately returns at once without parking", async (t)
 	assert.equal(manager.stop(task.id), true);
 	await manager.whenDone(task.id);
 });
+
+test("userPromoteAfterMs lets a quick command finish in the foreground", async (t) => {
+	const { root, manager, sent } = await fixture(t);
+	const result = await manager.runForeground("sleep 0.05; echo done", root, {
+		onData: () => {},
+		promoteAfterMs: 3000,
+		userPromoteAfterMs: 1000,
+	});
+	assert.deepEqual(result, { promoted: false, exitCode: 0 });
+	assert.equal(sent.length, 0);
+});
+
+test("userPromoteAfterMs moves a slower command to the background as a user promotion", async (t) => {
+	const { root, manager, sent } = await fixture(t);
+	const started = Date.now();
+	const result = await manager.runForeground("sleep 0.6; echo done", root, {
+		onData: () => {},
+		promoteAfterMs: 3000,
+		userPromoteAfterMs: 150,
+	});
+	assert.equal(result.promoted, true);
+	if (!result.promoted) return;
+	assert.equal(result.task.promotedBy, "user");
+	assert.ok((result.task.promotedAfterMs ?? 0) >= 100, "waits for the grace first");
+	assert.ok(Date.now() - started < 600, "does not wait for the command or the timed threshold");
+	await manager.whenDone(result.task.id);
+	assert.match(sent[0].message.content, /bg-1 exited with code 0/);
+});
+
+test("the timed threshold still wins when it is shorter than userPromoteAfterMs", async (t) => {
+	const { root, manager } = await fixture(t);
+	const result = await manager.runForeground("sleep 0.6", root, {
+		onData: () => {},
+		promoteAfterMs: 100,
+		userPromoteAfterMs: 2000,
+	});
+	assert.equal(result.promoted, true);
+	if (!result.promoted) return;
+	assert.equal(result.task.promotedBy, "timeout");
+	await manager.whenDone(result.task.id);
+});
+
+test("userPromoteAfterMs applies to tool calls", async (t) => {
+	const { root, manager } = await fixture(t);
+	const quick = await manager.runToolForeground("grep", "g", root, (signal) => delayed(20, "hit", signal), String, {
+		userPromoteAfterMs: 500,
+	});
+	assert.deepEqual(quick, { promoted: false, value: "hit" });
+
+	const slow = await manager.runToolForeground("grep", "g2", root, (signal) => delayed(400, "late", signal), String, {
+		userPromoteAfterMs: 100,
+	});
+	assert.equal(slow.promoted, true);
+	if (!slow.promoted) return;
+	assert.equal(slow.task.promotedBy, "user");
+	await manager.whenDone(slow.task.id);
+});

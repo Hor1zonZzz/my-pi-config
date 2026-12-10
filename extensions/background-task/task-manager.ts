@@ -68,6 +68,12 @@ export interface ForegroundOptions {
 	promoteAfterMs?: number;
 	/** When set, move the command to the background right away (e.g. a user message is already queued). */
 	promoteImmediately?: PromotionReason;
+	/**
+	 * A user message is queued: move a command still running after this many milliseconds to the
+	 * background as a "user" promotion, so a quick command still returns its result in the
+	 * foreground. Whichever of this and `promoteAfterMs` comes first applies.
+	 */
+	userPromoteAfterMs?: number;
 }
 
 interface ForegroundRun {
@@ -114,6 +120,8 @@ export interface ToolForegroundOptions {
 	promoteAfterMs?: number;
 	/** As for {@link ForegroundOptions.promoteImmediately}. */
 	promoteImmediately?: PromotionReason;
+	/** As for {@link ForegroundOptions.userPromoteAfterMs}. */
+	userPromoteAfterMs?: number;
 }
 
 export type ToolForegroundResult<T> =
@@ -121,6 +129,30 @@ export type ToolForegroundResult<T> =
 	| { promoted: true; task: TaskRecord; tail: string[] };
 
 let foregroundCounter = 0;
+
+/**
+ * Start the promotion rules of a foreground run: right away, after `userPromoteAfterMs` as a
+ * "user" promotion, or after `promoteAfterMs` as a "timeout" one. Returns a cancel function.
+ */
+function schedulePromotion(
+	promote: (reason: PromotionReason) => void,
+	options: { promoteAfterMs?: number; promoteImmediately?: PromotionReason; userPromoteAfterMs?: number },
+): () => void {
+	if (options.promoteImmediately) {
+		promote(options.promoteImmediately);
+		return () => {};
+	}
+	const timers: ReturnType<typeof setTimeout>[] = [];
+	if (options.userPromoteAfterMs !== undefined) {
+		timers.push(setTimeout(() => promote("user"), Math.max(0, options.userPromoteAfterMs)));
+	}
+	if (options.promoteAfterMs !== undefined && options.promoteAfterMs > 0) {
+		timers.push(setTimeout(() => promote("timeout"), options.promoteAfterMs));
+	}
+	return () => {
+		for (const timer of timers) clearTimeout(timer);
+	};
+}
 
 interface RunningTask {
 	record: TaskRecord;
@@ -490,17 +522,12 @@ export class BackgroundTaskManager {
 		if (options.signal?.aborted) onToolAbort();
 		else options.signal?.addEventListener("abort", onToolAbort, { once: true });
 
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		if (options.promoteImmediately) {
-			entry.promote(options.promoteImmediately);
-		} else if (options.promoteAfterMs !== undefined && options.promoteAfterMs > 0) {
-			timer = setTimeout(() => entry.promote("timeout"), options.promoteAfterMs);
-		}
+		const cancelPromotion = schedulePromotion(entry.promote, options);
 		const first = await Promise.race([
 			run.execution.then(() => ({ kind: "done" as const })),
 			promotion.then((reason) => ({ kind: "promote" as const, reason })),
 		]);
-		clearTimeout(timer);
+		cancelPromotion();
 
 		// The ID is reserved first, so a failure leaves the command running in the foreground.
 		const id =
@@ -632,17 +659,12 @@ export class BackgroundTaskManager {
 		if (options.signal?.aborted) onToolAbort();
 		else options.signal?.addEventListener("abort", onToolAbort, { once: true });
 
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		if (options.promoteImmediately) {
-			entry.promote(options.promoteImmediately);
-		} else if (options.promoteAfterMs !== undefined && options.promoteAfterMs > 0) {
-			timer = setTimeout(() => entry.promote("timeout"), options.promoteAfterMs);
-		}
+		const cancelPromotion = schedulePromotion(entry.promote, options);
 		const first = await Promise.race([
 			run.execution.then(() => ({ kind: "done" as const })),
 			promotion.then((reason) => ({ kind: "promote" as const, reason })),
 		]);
-		clearTimeout(timer);
+		cancelPromotion();
 
 		const id =
 			first.kind === "promote" && this.canPromote(session)

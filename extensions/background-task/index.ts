@@ -67,6 +67,8 @@ const PROMPT_SECTION = "scratchpad";
 const BACKGROUND_TOOLS = ["background_task", "wait", "monitor"];
 /** Thrown through the built-in bash execution once its command has moved to the background. */
 const PROMOTED = "moved to background";
+/** How long a call started while a user message is queued may run before it moves to the background. */
+const STEER_GRACE_MS = 1000;
 
 /** The text of a tool result, for errors rendered without the custom card. */
 function errorText(result: { content: { type: string; text?: string }[] }, theme: Theme): Text {
@@ -115,6 +117,9 @@ export default function (pi: ExtensionAPI) {
 	let scratchpad: string | undefined;
 	const promoteAfterMs = promoteAfterMsFrom(process.env.PI_BASH_BACKGROUND_AFTER_MS);
 	const promoteAfter = formatDuration(promoteAfterMs);
+	// A bash or grep call that starts while a user message is queued gets this long to finish in the
+	// foreground before it moves to the background, so a quick command still returns its result.
+	const steerGraceMs = promoteAfterMs > 0 ? Math.min(STEER_GRACE_MS, promoteAfterMs) : STEER_GRACE_MS;
 	let bashRegistered = false;
 	let grepRegistered = false;
 	let pendingUserSteer = false;
@@ -172,8 +177,8 @@ export default function (pi: ExtensionAPI) {
 				);
 			},
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				const promoteImmediately = pendingUserSteer && ctx.hasPendingMessages() ? ("user" as const) : undefined;
-				if (promoteImmediately) pendingUserSteer = false;
+				// The flag stays set until the user message is delivered, so every call started before then gets the grace.
+				const userPromoteAfterMs = pendingUserSteer && ctx.hasPendingMessages() ? steerGraceMs : undefined;
 				let promoted: { task: TaskRecord; tail: string[] } | undefined;
 				const definition = createBashToolDefinition(ctx.cwd, {
 					operations: {
@@ -181,7 +186,7 @@ export default function (pi: ExtensionAPI) {
 							const result = await manager.runForeground(command, cwd, {
 								...options,
 								promoteAfterMs: promoteAfterMs > 0 ? promoteAfterMs : undefined,
-								promoteImmediately,
+								userPromoteAfterMs,
 							});
 							if (!result.promoted) return { exitCode: result.exitCode };
 							promoted = { task: result.task, tail: result.tail };
@@ -248,8 +253,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			},
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				const promoteImmediately = pendingUserSteer && ctx.hasPendingMessages() ? ("user" as const) : undefined;
-				if (promoteImmediately) pendingUserSteer = false;
+				const userPromoteAfterMs = pendingUserSteer && ctx.hasPendingMessages() ? steerGraceMs : undefined;
 				const definition = createGrepToolDefinition(ctx.cwd);
 				let promoted = false;
 				const label = [`grep ${JSON.stringify(params.pattern)}`, `in ${params.path ?? "."}`, params.glob ? `--glob ${params.glob}` : ""]
@@ -274,7 +278,7 @@ export default function (pi: ExtensionAPI) {
 							.map((part) => (part.type === "text" ? part.text : ""))
 							.filter(Boolean)
 							.join("\n"),
-					{ signal, promoteAfterMs: promoteAfterMs > 0 ? promoteAfterMs : undefined, promoteImmediately },
+					{ signal, promoteAfterMs: promoteAfterMs > 0 ? promoteAfterMs : undefined, userPromoteAfterMs },
 				);
 				if (!result.promoted) return result.value;
 				promoted = true;

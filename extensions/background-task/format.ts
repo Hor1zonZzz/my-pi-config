@@ -44,6 +44,11 @@ export interface TaskRecord {
 	promotedBy?: PromotionReason;
 	/** The `bash` call's timeout in seconds, which still applies in the background. */
 	timeout?: number;
+	/**
+	 * Set for a non-shell tool call (such as `grep`) that moved to the background. It has no
+	 * process group; `command` describes the call and the log receives its result text.
+	 */
+	tool?: string;
 }
 
 export function formatDuration(ms: number): string {
@@ -98,15 +103,21 @@ export function outcomeText(task: TaskRecord): string {
 		return task.stopReason === "user" ? "was stopped by the user" : "was stopped";
 	}
 	if (task.signal) return `was terminated by ${task.signal} (exit ${task.exitCode})`;
+	if (task.tool) return "finished";
 	return `exited with code ${task.exitCode}`;
+}
+
+/** How a task's command line is labelled: a shell command, or a tool call such as `grep`. */
+function commandLabel(task: Pick<TaskRecord, "tool">): string {
+	return task.tool ? "Call" : "Command";
 }
 
 export function completionMessage(task: TaskRecord, tail: readonly string[]): string {
 	const elapsed = formatDuration((task.endedAt ?? task.startedAt) - task.startedAt);
 	const lines = [
-		`Background task ${task.id} ${outcomeText(task)} after ${elapsed}.`,
+		`Background task ${task.id}${task.tool ? ` (${task.tool})` : ""} ${outcomeText(task)} after ${elapsed}.`,
 		"",
-		`Command: ${clip(task.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
+		`${commandLabel(task)}: ${clip(task.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
 		`Working directory: ${task.cwd}`,
 		`Log: ${task.logPath} (${task.lines} line${task.lines === 1 ? "" : "s"})`,
 	];
@@ -119,7 +130,7 @@ export function completionMessage(task: TaskRecord, tail: readonly string[]): st
 			codeBlock(shown.join("\n")),
 		);
 	} else {
-		lines.push("", "The command produced no output.");
+		lines.push("", task.tool ? "The call returned no text." : "The command produced no output.");
 	}
 	return lines.join("\n");
 }
@@ -139,13 +150,14 @@ export function startedMessage(task: TaskRecord): string {
 /** The `bash` result for a command that is still running and continues in the background. */
 export function promotedMessage(task: TaskRecord, tail: readonly string[]): string {
 	const after = formatDuration(task.promotedAfterMs ?? 0);
+	if (task.tool) return promotedToolMessage(task, after);
 	const pgid = task.pgid ? ` (process group ${task.pgid})` : "";
 	const lines =
 		task.promotedBy === "user"
 			? [
 					`The command was moved to the background after ${after} because a new user message arrived, and continues as background task ${task.id}${pgid}.`,
 					"Read and address the new user message first.",
-					`After answering, if your next step still depends on ${task.id}, call \`wait_background({ id: "${task.id}" })\` to resume waiting (it remains interruptible if the user sends another message); otherwise continue other work or end your turn and its exit will wake you automatically.`,
+					`After answering, if your next step still depends on ${task.id}, call \`wait({ id: "${task.id}" })\` to resume waiting (it remains interruptible if the user sends another message); otherwise continue other work or end your turn and its exit will wake you automatically.`,
 				]
 			: [`The command was still running after ${after}, so it continues as background task ${task.id}${pgid}.`];
 	lines.push(
@@ -167,6 +179,26 @@ export function promotedMessage(task: TaskRecord, tail: readonly string[]): stri
 	return lines.join("\n");
 }
 
+/** The result of a non-shell tool call (such as `grep`) that is still running and continues in the background. */
+function promotedToolMessage(task: TaskRecord, after: string): string {
+	const lines =
+		task.promotedBy === "user"
+			? [
+					`The ${task.tool} call was moved to the background after ${after} because a new user message arrived, and continues as background task ${task.id}.`,
+					"Read and address the new user message first.",
+					`After answering, if your next step still depends on ${task.id}, call \`wait({ id: "${task.id}" })\`; otherwise continue other work or end your turn and its result will wake you automatically.`,
+				]
+			: [
+					`The ${task.tool} call was still running after ${after}, so it continues as background task ${task.id}.`,
+					`Continue with work that does not need its result, call \`wait({ id: "${task.id}" })\` when your next step depends on it, or end your turn.`,
+				];
+	lines.push(
+		`Its result will be reported automatically when it finishes and written to ${task.logPath}. Do not repeat the call or poll for it.`,
+		"The user can stop it with /bg stop.",
+	);
+	return lines.join("\n");
+}
+
 /** Tones for compact list states, mapped to theme colors by the UI. */
 export type StateTone = "running" | "success" | "error" | "muted";
 
@@ -177,6 +209,7 @@ export function shortOutcome(task: TaskRecord): { text: string; tone: StateTone 
 	if (task.stopReason === "timeout") return { text: "timeout", tone: "error" };
 	if (task.status === "stopped") return { text: "stopped", tone: "muted" };
 	if (task.signal) return { text: task.signal, tone: "muted" };
+	if (task.tool) return { text: "done", tone: "success" };
 	return { text: `exit ${task.exitCode}`, tone: task.exitCode === 0 ? "success" : "error" };
 }
 
@@ -204,7 +237,7 @@ export function checkMessage(
 		`Background task ${task.id} is still running after ${elapsed}${progress}.`,
 		`Check that it is progressing as expected. If it is stuck, failing, or no longer needed, stop it with ${stop} and adjust; if it looks fine, say so in one line and continue. Its exit is still reported automatically, so do not poll or sleep waiting for it.`,
 		"",
-		`Command: ${clip(task.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
+		`${commandLabel(task)}: ${clip(task.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
 		`Log: ${task.logPath} (${lineCount} line${lineCount === 1 ? "" : "s"} so far)`,
 	];
 	const shown = boundedTail(tail);
@@ -265,7 +298,7 @@ export function waitInterruptedMessage(
 		`Still running (${running.length}):`,
 		...runningSummaryLines(running, false),
 		"",
-		"Call `wait_background` again afterwards if you still want to wait for them (remains interruptible), or end your turn and their exit will wake you automatically.",
+		"Call `wait` again afterwards if you still want to wait for them (remains interruptible), or end your turn and their exit will wake you automatically.",
 	];
 	return lines.join("\n");
 }
@@ -276,7 +309,7 @@ export function waitTimeoutMessage(waitedMs: number, running: readonly WaitRunni
 		"",
 		...runningSummaryLines(running, true),
 		"",
-		"Call `wait_background` again to keep waiting, stop any stuck task with `kill -- -<pgid>`, or end your turn and its exit will wake you automatically.",
+		"Call `wait` again to keep waiting, stop any stuck task with `kill -- -<pgid>`, or end your turn and its exit will wake you automatically.",
 	];
 	return lines.join("\n");
 }

@@ -69,7 +69,7 @@ test("promoted message distinguishes user interruption from timeout promotion", 
 	const byUser = promotedMessage({ ...running, promotedBy: "user" }, ["building"]);
 	assert.match(byUser, /moved to the background after 3s because a new user message arrived/);
 	assert.match(byUser, /Read and address the new user message first\./);
-	assert.match(byUser, /wait_background\(\{ id: "bg-1" \}\)/);
+	assert.match(byUser, /`wait\(\{ id: "bg-1" \}\)`/);
 	assert.match(byUser, /kill -- -4242/);
 
 	const byTimeout = promotedMessage({ ...running, promotedBy: "timeout", promotedAfterMs: 30_000 }, ["building"]);
@@ -93,7 +93,7 @@ test("wait messages format interrupted, timed-out, and idle states", () => {
 	const interrupted = waitInterruptedMessage(running, "user");
 	assert.match(interrupted, /Stopped waiting because a new user message arrived/);
 	assert.match(interrupted, /bg-1 \(running 1m05s, 12 lines, \+4 new lines, pgid 1234\)/);
-	assert.match(interrupted, /wait_background/);
+	assert.match(interrupted, /Call `wait` again/);
 
 	const timedOut = waitTimeoutMessage(270_000, running);
 	assert.match(timedOut, /Wait window elapsed after 4m30s; 1 background task is still running/);

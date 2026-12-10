@@ -107,6 +107,19 @@ export type ForegroundResult =
 	| { promoted: false; exitCode: number | null }
 	| { promoted: true; task: TaskRecord; tail: string[] };
 
+export interface ToolForegroundOptions {
+	/** The tool call's abort signal; it stops being followed once the call moves to the background. */
+	signal?: AbortSignal;
+	/** As for {@link ForegroundOptions.promoteAfterMs}. */
+	promoteAfterMs?: number;
+	/** As for {@link ForegroundOptions.promoteImmediately}. */
+	promoteImmediately?: PromotionReason;
+}
+
+export type ToolForegroundResult<T> =
+	| { promoted: false; value: T }
+	| { promoted: true; task: TaskRecord; tail: string[] };
+
 let foregroundCounter = 0;
 
 interface RunningTask {
@@ -137,10 +150,10 @@ export class BackgroundTaskManager {
 	private readonly running = new Map<string, RunningTask>();
 	/** `bash` commands still running in the foreground. */
 	private readonly foreground = new Set<ForegroundRun>();
-	/** Active `wait_background` callers parked on one or any running task. */
+	/** Active `wait` callers parked on one or any running task. */
 	private readonly waiters = new Set<TaskWaiter>();
 	private finished: TaskRecord[] = [];
-	/** The bounded output tail of finished tasks, for snapshots and `wait_background`. */
+	/** The bounded output tail of finished tasks, for snapshots and `wait`. */
 	private readonly finishedTails = new Map<string, string[]>();
 	private readonly ids = new IdSequence("bg");
 	private shuttingDown = false;
@@ -246,7 +259,7 @@ export class BackgroundTaskManager {
 		return { ...record };
 	}
 
-	/** Whether any `wait_background` call is currently parked waiting for a task. */
+	/** Whether any `wait` call is currently parked waiting for a task. */
 	hasWaiters(): boolean {
 		for (const waiter of this.waiters) {
 			if (!waiter.settled) return true;
@@ -255,7 +268,7 @@ export class BackgroundTaskManager {
 	}
 
 	/**
-	 * Wake every parked `wait_background` call without stopping any background task (e.g. when
+	 * Wake every parked `wait` call without stopping any background task (e.g. when
 	 * a new user message arrives). Returns how many waiters were signaled.
 	 */
 	interruptWaiters(reason: WaitInterruptReason = "user"): number {
@@ -540,6 +553,141 @@ export class BackgroundTaskManager {
 		return { promoted: false, exitCode: result.exitCode ?? null };
 	}
 
+	/**
+	 * Run a non-shell tool call (such as `grep`) in the foreground, promoted to a background
+	 * task under the same rules as {@link runForeground}: `promoteAfterMs`, `promoteImmediately`,
+	 * or `promoteForeground()`. `start` receives the signal that stops the call: the tool's
+	 * signal before promotion, `/bg stop` or shutdown after it. Once promoted, the call's result
+	 * text (`resultText`) becomes the task's log and is reported like a command's exit; a call
+	 * that fails or ends before promotion resolves or rejects as the plain call would.
+	 */
+	async runToolForeground<T>(
+		tool: string,
+		label: string,
+		cwd: string,
+		start: (signal: AbortSignal) => Promise<T>,
+		resultText: (value: T) => string,
+		options: ToolForegroundOptions,
+	): Promise<ToolForegroundResult<T>> {
+		const session = this.session;
+		const taskDir = this.taskDir;
+		const plain = async (): Promise<ToolForegroundResult<T>> => ({
+			promoted: false,
+			value: await start(options.signal ?? new AbortController().signal),
+		});
+		if (!session || !taskDir || this.shuttingDown) return plain();
+		try {
+			await mkdir(taskDir, { recursive: true });
+		} catch {
+			return plain();
+		}
+		foregroundCounter += 1;
+		const pending = join(taskDir, `.foreground-${process.pid}-${foregroundCounter}`);
+		const pendingLog = `${pending}.log`;
+		// Never written: a tool call has no process group. `track()` reads and removes it harmlessly.
+		const pidPath = `${pending}.pid`;
+		const startedAt = this.now();
+
+		const stream = createWriteStream(pendingLog, { flags: "w" });
+		stream.on("error", () => {});
+		const output = new OutputLog((text) => stream.write(text), TAIL_LINES);
+		const controller = new AbortController();
+		const run = { controller, stream, output, ended: false } as Launched;
+		controller.signal.addEventListener("abort", () => {
+			const reason: unknown = controller.signal.reason;
+			if (typeof reason === "string") run.stopReason = reason as StopReason;
+		});
+		let value: { value: T } | undefined;
+		run.execution = Promise.resolve()
+			.then(() => start(controller.signal))
+			.then(
+				(result): ExecOutcome => {
+					run.ended = true;
+					value = { value: result };
+					const text = resultText(result);
+					output.push(text.endsWith("\n") || text.length === 0 ? text : `${text}\n`);
+					return { exitCode: 0 };
+				},
+				(error: unknown): ExecOutcome => {
+					run.ended = true;
+					return { error: error instanceof Error ? error : new Error(String(error)) };
+				},
+			);
+
+		let resolvePromotion!: (reason: PromotionReason) => void;
+		const promotion = new Promise<PromotionReason>((resolveProm) => {
+			resolvePromotion = resolveProm;
+		});
+		const entry: ForegroundRun = {
+			controller,
+			promoting: false,
+			promote: (reason) => {
+				if (entry.promoting) return;
+				entry.promoting = true;
+				resolvePromotion(reason);
+			},
+		};
+		this.foreground.add(entry);
+		const onToolAbort = () => controller.abort();
+		if (options.signal?.aborted) onToolAbort();
+		else options.signal?.addEventListener("abort", onToolAbort, { once: true });
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		if (options.promoteImmediately) {
+			entry.promote(options.promoteImmediately);
+		} else if (options.promoteAfterMs !== undefined && options.promoteAfterMs > 0) {
+			timer = setTimeout(() => entry.promote("timeout"), options.promoteAfterMs);
+		}
+		const first = await Promise.race([
+			run.execution.then(() => ({ kind: "done" as const })),
+			promotion.then((reason) => ({ kind: "promote" as const, reason })),
+		]);
+		clearTimeout(timer);
+
+		const id =
+			first.kind === "promote" && this.canPromote(session)
+				? await this.ids.reserve(taskDir).catch(() => undefined)
+				: undefined;
+		if (id !== undefined && (run.ended || controller.signal.aborted || !this.canPromote(session))) {
+			await rm(join(taskDir, `${id}.json`), { force: true }).catch(() => {});
+		} else if (id !== undefined && first.kind === "promote") {
+			options.signal?.removeEventListener("abort", onToolAbort);
+			await touch(session.scratchpad).catch(() => {});
+			const logPath = join(taskDir, `${id}.log`);
+			const metaPath = join(taskDir, `${id}.json`);
+			await rename(pendingLog, logPath).catch(() => {});
+			const record: TaskRecord = {
+				id,
+				command: label,
+				cwd: resolve(cwd),
+				sessionId: session.sessionId,
+				logPath,
+				startedAt,
+				status: "running",
+				lines: 0,
+				promotedAfterMs: this.now() - startedAt,
+				promotedBy: first.reason,
+				tool,
+			};
+			this.foreground.delete(entry);
+			const done = this.track(record, run, pidPath, metaPath);
+			this.running.set(id, { record, controller, output, done });
+			this.updateStatus();
+			await writeJsonAtomic(metaPath, record).catch(() => {});
+			return { promoted: true, task: { ...record }, tail: [] };
+		}
+
+		const result = await run.execution;
+		options.signal?.removeEventListener("abort", onToolAbort);
+		this.foreground.delete(entry);
+		output.end();
+		await closeStream(stream);
+		await rm(pendingLog, { force: true }).catch(() => {});
+		if (result.error !== undefined) throw result.error;
+		if (!value) throw new Error(`${tool} returned no result.`);
+		return { promoted: false, value: value.value };
+	}
+
 	private canPromote(session: SessionBinding): boolean {
 		return !this.shuttingDown && this.session === session && this.running.size < MAX_RUNNING_TASKS;
 	}
@@ -751,6 +899,7 @@ export class BackgroundTaskManager {
 						stopReason: record.stopReason,
 						error: record.error,
 						timeout: record.timeout,
+						tool: record.tool,
 						command: record.command,
 						elapsedMs: (record.endedAt ?? record.startedAt) - record.startedAt,
 						lines: record.lines,
@@ -771,11 +920,12 @@ export class BackgroundTaskManager {
 	}
 }
 
-export const DEFAULT_PROMOTE_AFTER_MS = 0;
+export const DEFAULT_PROMOTE_AFTER_MS = 3000;
 
 /**
- * `PI_BASH_BACKGROUND_AFTER_MS`: optional milliseconds before `bash` moves a command to the
- * background automatically. `0` (default) waits in the foreground until exit or a new user message.
+ * `PI_BASH_BACKGROUND_AFTER_MS`: milliseconds before a `bash` command or `grep` call moves to
+ * the background automatically (default 3000). `0` waits in the foreground until it ends or a
+ * new user message arrives.
  */
 export function promoteAfterMsFrom(value: string | undefined): number {
 	if (value === undefined || value.trim() === "") return DEFAULT_PROMOTE_AFTER_MS;

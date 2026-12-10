@@ -1,12 +1,12 @@
 # Background Task
 
-Gives every Pi session its own scratchpad directory and adds three tools that run and coordinate shell commands without blocking the user:
+Gives every Pi session its own scratchpad directory and adds three tools that run and coordinate shell commands and slow tool calls without blocking the user:
 
 - `background_task` reports a command once, when it exits.
-- `wait_background` parks waiting for a specific (or any) running background task—returning immediately on completion, on a new user steering message (without stopping the task), or after a bounded wait window (default 4m30s, just under a 5-minute prompt cache window) with a progress snapshot.
+- `wait` parks waiting for a specific (or any) running background task—a `background_task` command, or a `bash` command or `grep` search that moved to the background—returning immediately on completion, on a new user steering message (without stopping the task), or after a bounded wait window (default 4m30s, just under a 5-minute prompt cache window) with a progress snapshot.
 - `monitor` delivers each stdout line of a watch script as an event while it runs, modeled on Claude Code's Monitor tool.
 
-In TUI and RPC sessions it also takes over the built-in `bash` tool, so a `bash` command normally waits for completion in the foreground, but moves to the background immediately (without killing the process) if a new user steering message arrives—or optionally after `PI_BASH_BACKGROUND_AFTER_MS` milliseconds if configured.
+In TUI and RPC sessions it also takes over the built-in `bash` and `grep` tools: a call that is still running after 3 seconds (`PI_BASH_BACKGROUND_AFTER_MS`), or when a new user steering message arrives, moves to the background without being stopped, and its result is reported later. This is an extension-level version of the asynchronous tool calls described in Anthropic's [async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools) docs: Pi has no native running tool results, so the late result arrives as a `background-task` custom message instead of a second `tool_result`, which works with every provider.
 
 ## Session scratchpad
 
@@ -56,30 +56,43 @@ bash({ command: string, timeout?: number })
 ```
 
 - The extension registers a `bash` tool built from Pi's own `createBashToolDefinition()`, so the schema, output truncation, live output, `PI_*` environment variables, and rendering stay those of the built-in tool. Only its process backend is replaced.
-- By default a command runs in the foreground until it exits, hits its `timeout`, or is aborted with Esc.
-- If a new user steering message arrives (Enter in TUI or `steer` in RPC; `followUp` via Alt+Enter does not interrupt) while a `bash` command is running in the foreground—or is already queued when `bash` starts—the command is immediately moved to background task `bg-N` without stopping it. The call returns at once with the task ID, process group, log path, and up to the last 30 lines (4 KiB) of output so far, instructing the model to read the new user message first and optionally call `wait_background` afterwards if its next step still depends on `bg-N`. The log at `<scratchpad>/background/<id>.log` holds the complete output from the start; the TUI shows it as `Full output: <log>`.
+- A command runs in the foreground until it exits, hits its `timeout`, is aborted with Esc, or reaches the promotion threshold (3 s by default, see below).
+- If a new user steering message arrives (Enter in TUI or `steer` in RPC; `followUp` via Alt+Enter does not interrupt) while a `bash` command is running in the foreground—or is already queued when `bash` starts—the command is immediately moved to background task `bg-N` without stopping it. The call returns at once with the task ID, process group, log path, and up to the last 30 lines (4 KiB) of output so far, instructing the model to read the new user message first and optionally call `wait` afterwards if its next step still depends on `bg-N`. The log at `<scratchpad>/background/<id>.log` holds the complete output from the start; the TUI shows it as `Full output: <log>`.
 - From then on it is an ordinary background task: Esc no longer stops it, it appears in `/bg` and the `bg` footer entry, and its exit is reported like any other task's. Any `timeout` passed to `bash` still applies to the whole run; when it expires, the task is killed and the report wakes the model.
 - While 16 background tasks are already running, a foreground command cannot be promoted and stays in the foreground.
-- `PI_BASH_BACKGROUND_AFTER_MS` optionally sets a timed promotion threshold in milliseconds (default `0`, meaning wait in the foreground until exit or a new user message). When set to a positive number, a command still running at that threshold also moves to the background automatically.
+- `PI_BASH_BACKGROUND_AFTER_MS` sets the timed promotion threshold in milliseconds for `bash` and `grep` (default `3000`). A command still running at that threshold moves to the background automatically; `0` waits in the foreground until exit or a new user message.
 - The takeover is registered from `session_start`. If `bash` was not active (for example `--tools read`), it stays inactive.
 - Before promotion, output is also written to a hidden `.foreground-*` file under `<scratchpad>/background/`, which is renamed to the task log on promotion and deleted otherwise.
 - Codemode scripts that call `bash` receive the promoted result as text, without `structuredContent`.
 
-## `wait_background`
+## `grep` takeover
 
 ```ts
-wait_background({ id?: string, timeout_seconds?: number })
+grep({ pattern: string, path?: string, glob?: string, ... })
+```
+
+- The extension registers a `grep` tool built from Pi's own `createGrepToolDefinition()`, so the schema, `rg` invocation, truncation, and rendering stay those of the built-in tool. Only how long the call may hold the turn changes.
+- A search still running after `PI_BASH_BACKGROUND_AFTER_MS` (default 3 s), or when a new user steering message arrives, moves to background task `bg-N` under the same rules as a promoted `bash` command. The call returns at once with the task ID; the search keeps running, and when it finishes its result text is written to `<scratchpad>/background/<id>.log` and reported like a command's exit (`Background task bg-N (grep) finished …` with the end of the result), or returned directly to a parked `wait`.
+- A search that ends or fails before the threshold returns or fails exactly like the built-in tool. Esc stops it before promotion; afterwards only `/bg stop <id>` (or shutdown) does.
+- A promoted search has no process group, so it is stopped with `/bg stop`, not `kill`.
+- Like the `bash` takeover it is registered from `session_start` in UI sessions only, and stays inactive when `grep` was not active (Pi's default tool set leaves `grep` off).
+- Other tools are not wrapped: Pi lets an extension replace only built-in tools by name. `edit` and `write` would race with the model's next edits if moved to the background, and `read`, `find`, and `ls` finish fast.
+
+## `wait`
+
+```ts
+wait({ id?: string, timeout_seconds?: number })
 ```
 
 - Modeled on Claude Code Code Mode's `Poll` wait loop: lets the model resume waiting for a specific background task (`id`) or any running background task (when `id` is omitted) after handling a mid-run user message or whenever the next step depends on the task's result.
 - Returns immediately when a matching task finishes—returning its full exit report directly and suppressing the duplicate `background-task` steer message.
-- Returns immediately when a new user steering message arrives (or if one is already queued), leaving all background tasks running so the model can answer the user and call `wait_background` again afterwards.
-- Pressing Esc during `wait_background` cancels only the wait; background tasks keep running and their exit reports still wake the session later.
-- Bounded by `timeout_seconds` (default `270`s = 4m30s, clamped to `1`–`600`s) so long waits return a progress snapshot with new line counts and output tail before a 5-minute prompt cache expires; the model can call `wait_background` again to keep waiting, stop a stuck task, or end its turn and let the exit report wake it automatically.
+- Returns immediately when a new user steering message arrives (or if one is already queued), leaving all background tasks running so the model can answer the user and call `wait` again afterwards.
+- Pressing Esc during `wait` cancels only the wait; background tasks keep running and their exit reports still wake the session later.
+- Bounded by `timeout_seconds` (default `270`s = 4m30s, clamped to `1`–`600`s) so long waits return a progress snapshot with new line counts and output tail before a 5-minute prompt cache expires; the model can call `wait` again to keep waiting, stop a stuck task, or end its turn and let the exit report wake it automatically.
 
 ## Print and JSON modes
 
-`pi -p` and `--mode json` dispose the session as soon as the agent settles, which would kill every background task and monitor without a report. Sessions without a UI (`ctx.hasUI` false) therefore keep the built-in synchronous `bash` and deactivate `background_task`, `wait_background`, and `monitor`.
+`pi -p` and `--mode json` dispose the session as soon as the agent settles, which would kill every background task and monitor without a report. Sessions without a UI (`ctx.hasUI` false) therefore keep the built-in synchronous `bash` and `grep` and deactivate `background_task`, `wait`, and `monitor`.
 
 ## `monitor`
 

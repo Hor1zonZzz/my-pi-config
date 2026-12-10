@@ -277,12 +277,102 @@ test("promoteImmediately moves a new foreground command straight to the backgrou
 });
 
 test("the promotion threshold comes from the environment", () => {
-	assert.equal(promoteAfterMsFrom(undefined), 0);
-	assert.equal(promoteAfterMsFrom(""), 0);
+	assert.equal(promoteAfterMsFrom(undefined), 3000);
+	assert.equal(promoteAfterMsFrom(""), 3000);
 	assert.equal(promoteAfterMsFrom("5000"), 5000);
 	assert.equal(promoteAfterMsFrom("0"), 0);
-	assert.equal(promoteAfterMsFrom("-1"), 0);
-	assert.equal(promoteAfterMsFrom("soon"), 0);
+	assert.equal(promoteAfterMsFrom("-1"), 3000);
+	assert.equal(promoteAfterMsFrom("soon"), 3000);
+});
+
+function delayed<T>(ms: number, value: T, signal: AbortSignal): Promise<T> {
+	return new Promise((resolveValue, reject) => {
+		const timer = setTimeout(() => resolveValue(value), ms);
+		signal.addEventListener("abort", () => {
+			clearTimeout(timer);
+			reject(new Error("Operation aborted"));
+		}, { once: true });
+	});
+}
+
+test("a tool call that finishes in time returns its own result and leaves nothing behind", async (t) => {
+	const { root, manager, sent } = await fixture(t);
+	const result = await manager.runToolForeground("grep", "grep \"x\" in .", root, (signal) => delayed(10, "a.ts:1: x", signal), (v) => v, {
+		promoteAfterMs: 5000,
+	});
+	assert.deepEqual(result, { promoted: false, value: "a.ts:1: x" });
+	assert.deepEqual(await backgroundFiles(root), []);
+	assert.equal(sent.length, 0);
+});
+
+test("a tool call still running at the threshold becomes a task whose result is reported", async (t) => {
+	const { root, manager, sent } = await fixture(t);
+	const tool = new AbortController();
+	const result = await manager.runToolForeground(
+		"grep",
+		"grep \"x\" in .",
+		root,
+		(signal) => delayed(300, { text: "a.ts:1: x\nb.ts:2: x" }, signal),
+		(v) => v.text,
+		{ signal: tool.signal, promoteAfterMs: 100 },
+	);
+	assert.equal(result.promoted, true);
+	if (!result.promoted) return;
+	assert.equal(result.task.id, "bg-1");
+	assert.equal(result.task.tool, "grep");
+	assert.equal(result.task.pgid, undefined);
+	// Esc on the finished tool call must not reach the background call.
+	tool.abort();
+	await manager.whenDone(result.task.id);
+	assert.equal(await readFile(result.task.logPath, "utf8"), "a.ts:1: x\nb.ts:2: x\n");
+	assert.deepEqual(await backgroundFiles(root), ["bg-1.json", "bg-1.log"]);
+	assert.equal(sent.length, 1);
+	assert.deepEqual(sent[0].options, { deliverAs: "steer", triggerTurn: true });
+	assert.match(sent[0].message.content, /bg-1 \(grep\) finished/);
+	assert.match(sent[0].message.content, /Call: grep "x" in \./);
+	assert.match(sent[0].message.content, /a\.ts:1: x\nb\.ts:2: x/);
+	assert.equal(sent[0].message.details.tool, "grep");
+});
+
+test("a tool call fails or aborts like the plain call before promotion", async (t) => {
+	const { root, manager } = await fixture(t);
+	await assert.rejects(
+		manager.runToolForeground("grep", "g", root, async () => { throw new Error("bad regex"); }, String, { promoteAfterMs: 1000 }),
+		/bad regex/,
+	);
+	const tool = new AbortController();
+	const pending = manager.runToolForeground("grep", "g", root, (signal) => delayed(5000, "x", signal), String, {
+		signal: tool.signal,
+		promoteAfterMs: 2000,
+	});
+	setTimeout(() => tool.abort(), 20);
+	await assert.rejects(pending, /aborted/);
+	assert.deepEqual(await backgroundFiles(root), []);
+});
+
+test("promoteForeground and /bg stop apply to a tool call, and wait consumes its result", async (t) => {
+	const { root, manager, sent } = await fixture(t);
+	const pending = manager.runToolForeground("grep", "g", root, (signal) => delayed(200, "found", signal), String, {});
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(manager.promoteForeground("user"), 1);
+	const result = await pending;
+	assert.equal(result.promoted, true);
+	if (!result.promoted) return;
+	assert.equal(result.task.promotedBy, "user");
+	const waited = await manager.wait({ taskId: result.task.id, timeoutMs: 5000 });
+	assert.equal(waited.kind, "completed");
+	if (waited.kind === "completed") assert.deepEqual(waited.tail, ["found"]);
+	assert.equal(sent.length, 0, "a result consumed by wait is not sent again");
+
+	const second = await manager.runToolForeground("grep", "g2", root, (signal) => delayed(5000, "never", signal), String, {
+		promoteImmediately: "user",
+	});
+	assert.equal(second.promoted, true);
+	if (!second.promoted) return;
+	assert.equal(manager.stop(second.task.id), true);
+	await manager.whenDone(second.task.id);
+	assert.equal(manager.snapshot(second.task.id)?.record.status, "stopped");
+	assert.deepEqual(sent.at(-1)?.options, { triggerTurn: false });
 });
 
 test("reminds the model to check a task at every interval while it runs", async (t) => {
@@ -337,7 +427,7 @@ test("wait returns task completion directly and suppresses duplicate exit messag
 	assert.equal(result.task.exitCode, 2);
 	assert.deepEqual(result.tail, ["done-from-wait"]);
 	await manager.whenDone(task.id);
-	assert.equal(sent.length, 0, "completion consumed by wait_background must not send a duplicate steer message");
+	assert.equal(sent.length, 0, "completion consumed by wait must not send a duplicate steer message");
 
 	// Calling wait again on an already-finished task returns its stored outcome immediately.
 	const again = await manager.wait({ taskId: task.id, timeoutMs: 5000 });

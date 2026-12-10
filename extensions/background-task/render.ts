@@ -65,12 +65,13 @@ interface State {
 
 function taskState(task: TaskRecord): State {
 	if (task.status === "running") return { icon: spinner(), label: "running", color: "accent" };
-	if (task.status === "failed") return { icon: "✗", label: "failed to start", color: "error" };
+	if (task.status === "failed") return { icon: "✗", label: task.tool ? "failed" : "failed to start", color: "error" };
 	if (task.status === "stopped") {
 		if (task.stopReason === "timeout") return { icon: "✗", label: `killed by its ${task.timeout}s timeout`, color: "error" };
 		return { icon: "■", label: task.stopReason === "user" ? "stopped by you" : "stopped", color: "muted" };
 	}
 	if (task.signal) return { icon: "■", label: `terminated by ${task.signal}`, color: "muted" };
+	if (task.tool) return { icon: "✓", label: "done", color: "success" };
 	return task.exitCode === 0
 		? { icon: "✓", label: "exit 0", color: "success" }
 		: { icon: "✗", label: `exit ${task.exitCode}`, color: "error" };
@@ -346,6 +347,7 @@ function taskRecordFrom(details: Details): TaskRecord {
 		error: str(details.error),
 		timeout: num(details.timeout),
 		lines: num(details.lines) ?? 0,
+		tool: str(details.tool),
 	};
 }
 

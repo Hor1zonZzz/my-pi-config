@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import {
 	type BashToolDetails,
 	createBashToolDefinition,
+	createGrepToolDefinition,
 	createLocalBashOperations,
 	defineTool,
 	type ExtensionAPI,
@@ -62,7 +63,7 @@ const STATUS_KEY = "background-task";
 const MONITOR_STATUS_KEY = "monitor";
 const PROMPT_SECTION = "scratchpad";
 /** Tools that need a session that outlives the turn; print and JSON modes exit once the agent settles. */
-const BACKGROUND_TOOLS = ["background_task", "wait_background", "monitor"];
+const BACKGROUND_TOOLS = ["background_task", "wait", "monitor"];
 /** Thrown through the built-in bash execution once its command has moved to the background. */
 const PROMOTED = "moved to background";
 
@@ -113,6 +114,7 @@ export default function (pi: ExtensionAPI) {
 	const promoteAfterMs = promoteAfterMsFrom(process.env.PI_BASH_BACKGROUND_AFTER_MS);
 	const promoteAfter = formatDuration(promoteAfterMs);
 	let bashRegistered = false;
+	let grepRegistered = false;
 	let pendingUserSteer = false;
 
 	// Takes over the built-in bash tool: the built-in definition keeps its schema, truncation,
@@ -125,8 +127,8 @@ export default function (pi: ExtensionAPI) {
 				: `${builtin.description} If a new user message arrives while a command is running, the command continues as a background task and its exit is reported later.`;
 		const bashGuideline =
 			promoteAfterMs > 0
-				? `A bash command still running after ${promoteAfter}, or when a new user message arrives, is moved to the background: the call returns with the task ID, log path, and output so far, and the exit is reported automatically. Address any new user message first, then call wait_background if your next step depends on the command, continue other work, or end your turn.`
-				: "A bash command normally waits for completion in the foreground. If a new user message arrives while it is running, it is moved to the background automatically and the call returns with the task ID, log path, and output so far; read and address the new user message first, then call wait_background if your next step still depends on it (or end your turn and its exit will wake you automatically).";
+				? `A bash command still running after ${promoteAfter}, or when a new user message arrives, is moved to the background: the call returns with the task ID, log path, and output so far, and the exit is reported automatically. Address any new user message first, then call wait if your next step depends on the command, continue other work, or end your turn.`
+				: "A bash command normally waits for completion in the foreground. If a new user message arrives while it is running, it is moved to the background automatically and the call returns with the task ID, log path, and output so far; read and address the new user message first, then call wait if your next step still depends on it (or end your turn and its exit will wake you automatically).";
 		pi.registerTool({
 			...builtin,
 			description: bashDescription,
@@ -210,6 +212,84 @@ export default function (pi: ExtensionAPI) {
 			},
 		});
 	};
+	// Takes over the built-in grep tool: a search still running after the threshold (or when a new
+	// user message arrives) continues as a background task whose result text is reported later.
+	// Everything else (schema, rg invocation, truncation, rendering) is the built-in definition.
+	const registerGrep = () => {
+		const builtin = createGrepToolDefinition(process.cwd());
+		const when = promoteAfterMs > 0 ? `after ${promoteAfter} (or when a new user message arrives)` : "when a new user message arrives";
+		pi.registerTool({
+			...builtin,
+			description: `${builtin.description} A search still running ${when} continues as a background task, and its result is reported later.`,
+			promptGuidelines: [
+				...(builtin.promptGuidelines ?? []),
+				`A grep search still running ${when} is moved to the background and returns a task ID; its result is reported automatically. Do not repeat the search; continue other work, call wait if your next step depends on it, or end your turn.`,
+			],
+			renderResult(result, options, theme, context) {
+				const details = result.details as
+					| { backgroundTaskId?: string; logPath?: string; promotedAfterMs?: number; promotedBy?: PromotionReason }
+					| undefined;
+				if (!details?.backgroundTaskId || options.isPartial) {
+					return builtin.renderResult
+						? builtin.renderResult(result as Parameters<typeof builtin.renderResult>[0], options, theme, context)
+						: new Text("", 0, 0);
+				}
+				return renderTaskRow(
+					theme,
+					{
+						taskId: details.backgroundTaskId,
+						logPath: details.logPath,
+						promotedAfterMs: details.promotedAfterMs ?? promoteAfterMs,
+						promotedBy: details.promotedBy,
+					},
+					options.expanded,
+				);
+			},
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				const promoteImmediately = pendingUserSteer && ctx.hasPendingMessages() ? ("user" as const) : undefined;
+				if (promoteImmediately) pendingUserSteer = false;
+				const definition = createGrepToolDefinition(ctx.cwd);
+				let promoted = false;
+				const label = [`grep ${JSON.stringify(params.pattern)}`, `in ${params.path ?? "."}`, params.glob ? `--glob ${params.glob}` : ""]
+					.filter(Boolean)
+					.join(" ");
+				const result = await manager.runToolForeground(
+					"grep",
+					label,
+					ctx.cwd,
+					(callSignal) =>
+						definition.execute(
+							toolCallId,
+							params,
+							callSignal,
+							(update) => {
+								if (!promoted) onUpdate?.(update);
+							},
+							ctx,
+						),
+					(value) =>
+						value.content
+							.map((part) => (part.type === "text" ? part.text : ""))
+							.filter(Boolean)
+							.join("\n"),
+					{ signal, promoteAfterMs: promoteAfterMs > 0 ? promoteAfterMs : undefined, promoteImmediately },
+				);
+				if (!result.promoted) return result.value;
+				promoted = true;
+				const { task } = result;
+				return {
+					content: [{ type: "text", text: promotedMessage(task, []) }],
+					// Not GrepToolDetails: the renderer above recognizes a moved search by backgroundTaskId.
+					details: {
+						backgroundTaskId: task.id,
+						logPath: task.logPath,
+						promotedAfterMs: task.promotedAfterMs,
+						promotedBy: task.promotedBy,
+					} as unknown as undefined,
+				};
+			},
+		});
+	};
 	const panels = new StatusPanels([
 		{
 			kind: "bg",
@@ -280,7 +360,7 @@ export default function (pi: ExtensionAPI) {
 				promoteAfterMs > 0
 					? `Use background_task for servers, watchers, and other commands that keep running, and for commands you know will take minutes, so the call returns at once. Other long commands can use bash, which moves a command to the background after ${promoteAfter} or when a new user message arrives.`
 					: "Use background_task for servers, watchers, and other commands that keep running, and for commands you know will take minutes that you do not need to wait for, so the call returns at once. Commands run with bash wait in the foreground unless a new user message arrives, in which case they move to the background automatically.",
-				"After starting a background task, do not sleep or poll in bash waiting for it. Continue with other work, call wait_background when your next step depends on its completion (it remains interruptible by new user messages), or end your turn and let its exit report wake you automatically.",
+				"After starting a background task, do not sleep or poll in bash waiting for it. Continue with other work, call wait when your next step depends on its completion (it remains interruptible by new user messages), or end your turn and let its exit report wake you automatically.",
 				"Read a background task's log with read; the exit report gives its line count, so use an offset near the end. Stop a task with `kill -- -<pgid>`, and stop servers you started once they are no longer needed.",
 				`Every ${CHECK_INTERVAL_MS / 60_000} minutes a task is still running, you are sent the end of its log and asked to check it: if it is stuck, failing, or no longer needed, stop it and adjust; otherwise answer in one line. Prefer commands that print progress as they go, so these checks show whether it is advancing.`,
 			],
@@ -312,14 +392,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerTool(
 		defineTool({
-			name: "wait_background",
-			label: "Wait Background",
+			name: "wait",
+			label: "Wait",
 			description:
-				`Wait for a running background task (or any running background task when id is omitted) to finish, up to a bounded window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, max ${formatDuration(MAX_WAIT_TIMEOUT_MS)}). Returns immediately when a task finishes, when a new user steering message arrives (leaving tasks running so you can answer the user and wait again), or when the window elapses with a progress snapshot.`,
-			promptSnippet: "Park waiting for a background task to finish; wakes immediately on completion or a new user message",
+				`Wait for a running background task (or any running background task when id is omitted) to finish. Background tasks are background_task commands and bash commands or grep searches that moved to the background. Waits up to a bounded window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, max ${formatDuration(MAX_WAIT_TIMEOUT_MS)}). Returns immediately when a task finishes, when a new user steering message arrives (leaving tasks running so you can answer the user and wait again), or when the window elapses with a progress snapshot.`,
+			promptSnippet: "Wait for background tasks (bash, grep, background_task) to finish; wakes on completion or a new user message",
 			promptGuidelines: [
-				"Use wait_background to resume waiting for a background task (or any running task when id is omitted) when your next step still depends on its completion—for example after answering a mid-run user message that moved a bash command to the background.",
-				`wait_background wakes immediately if the user sends another steering message (leaving the task running so you can answer and call wait_background again) or after its wait window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, before prompt cache expires) with current progress so you can keep waiting.`,
+				"Use wait when your next step depends on a background task (or on whichever running task finishes first when id is omitted)—for example a bash command or grep search that moved to the background, or a background_task you started. Do not sleep or poll in bash instead.",
+				`wait wakes immediately if the user sends another steering message (leaving the task running so you can answer and call wait again) or after its wait window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, before prompt cache expires) with current progress so you can keep waiting.`,
 				"When nothing else depends on a background task right now, ending your turn also works—its exit report will wake you automatically.",
 			],
 			parameters: Type.Object({
@@ -581,12 +661,22 @@ export default function (pi: ExtensionAPI) {
 			// Print and JSON modes dispose the session as soon as the agent settles, which would
 			// kill background work silently, so they keep plain synchronous bash only.
 			pi.setActiveTools(pi.getActiveTools().filter((name) => !BACKGROUND_TOOLS.includes(name)));
-		} else if (!bashRegistered) {
-			bashRegistered = true;
-			const bashActive = pi.getActiveTools().includes("bash");
-			registerBash();
-			// Registering activates a tool; keep bash off when the user had disabled it.
-			if (!bashActive) pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "bash"));
+		} else {
+			// Registering activates a tool; keep bash and grep off when they were not active.
+			const active = new Set(pi.getActiveTools());
+			const registered: string[] = [];
+			if (!bashRegistered) {
+				bashRegistered = true;
+				registerBash();
+				registered.push("bash");
+			}
+			if (!grepRegistered) {
+				grepRegistered = true;
+				registerGrep();
+				registered.push("grep");
+			}
+			const inactive = registered.filter((name) => !active.has(name));
+			if (inactive.length > 0) pi.setActiveTools(pi.getActiveTools().filter((name) => !inactive.includes(name)));
 		}
 		void pruneScratchpads(scratchpadRoot(agentDir), dir).catch(() => {});
 	});

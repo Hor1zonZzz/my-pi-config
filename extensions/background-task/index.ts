@@ -57,6 +57,7 @@ import {
 	type WaitRowDetails,
 } from "./render.ts";
 import { type PanelDetail, type PanelRow, StatusPanels } from "./status-ui.ts";
+import { AbortDeferredSender } from "./process.ts";
 import { BackgroundTaskManager, CHECK_INTERVAL_MS, MESSAGE_TYPE, promoteAfterMsFrom } from "./task-manager.ts";
 
 const STATUS_KEY = "background-task";
@@ -102,13 +103,14 @@ export default function (pi: ExtensionAPI) {
 	// Pi's own shell backend: same shell resolution, PATH (including <agent-dir>/bin), and
 	// process-group tracking as the built-in bash tool, so Pi kills leftovers when it exits.
 	const operations = createLocalBashOperations();
+	const sender = new AbortDeferredSender((message, options) => pi.sendMessage(message, options));
 	const manager = new BackgroundTaskManager(
 		(command, cwd, options) => operations.exec(command, cwd, options),
-		(message, options) => pi.sendMessage(message, options),
+		(message, options) => sender.send(message, options),
 	);
 	const monitors = new MonitorManager(
 		(command, cwd, options) => operations.exec(command, cwd, options),
-		(message, options) => pi.sendMessage(message, options),
+		(message, options) => sender.send(message, options),
 	);
 	let scratchpad: string | undefined;
 	const promoteAfterMs = promoteAfterMsFrom(process.env.PI_BASH_BACKGROUND_AFTER_MS);
@@ -638,14 +640,27 @@ export default function (pi: ExtensionAPI) {
 		if (event.message.role === "user") pendingUserSteer = false;
 	});
 
-	pi.on("agent_end", () => {
+	pi.on("agent_start", (_event, ctx) => {
+		sender.onAgentStart(ctx.signal);
+	});
+
+	pi.on("agent_end", (event) => {
 		pendingUserSteer = false;
+		const aborted = event.messages.some(
+			(message) => message.role === "assistant" && message.stopReason === "aborted",
+		);
+		sender.onAgentEnd(aborted);
+	});
+
+	pi.on("agent_settled", () => {
+		sender.onAgentSettled();
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		pendingUserSteer = false;
 		const agentDir = getAgentDir();
 		const sessionId = ctx.sessionManager.getSessionId();
+		sender.reset(sessionId);
 		const dir = sessionScratchpad(agentDir, sessionId);
 		try {
 			await ensureScratchpad(dir);
@@ -689,6 +704,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		sender.reset();
 		await Promise.all([manager.shutdown(), monitors.shutdown()]);
 		panels.detach();
 	});

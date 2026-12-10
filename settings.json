@@ -1,5 +1,6 @@
 {
   "defaultThinkingLevel": "medium",
+  "hideThinkingBlock": true,
   "theme": "dark",
   "packages": [
     "npm:pi-annotate",

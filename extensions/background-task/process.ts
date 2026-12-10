@@ -27,6 +27,88 @@ export type SendFn = (
 	options: { deliverAs?: "steer"; triggerTurn: boolean },
 ) => void;
 
+/**
+ * Wraps `pi.sendMessage` so waking messages (`triggerTurn: true`) emitted while an active
+ * agent run is aborting are held until `agent_settled`, rather than being steered into the
+ * aborting run's queue where they would not be drained.
+ */
+export class AbortDeferredSender {
+	private readonly sendNow: SendFn;
+	private sessionId: string | undefined;
+	private aborting = false;
+	private signal: AbortSignal | undefined;
+	private onAbort: (() => void) | undefined;
+	private deferred: Array<{
+		sessionId: string | undefined;
+		message: CompletionMessage;
+		options: { deliverAs?: "steer"; triggerTurn: boolean };
+	}> = [];
+
+	constructor(sendNow: SendFn) {
+		this.sendNow = sendNow;
+	}
+
+	/** Bind to a session (or clear on shutdown), dropping any stale deferred messages. */
+	reset(sessionId?: string): void {
+		this.detachSignal();
+		this.aborting = false;
+		this.deferred = [];
+		this.sessionId = sessionId;
+	}
+
+	/** Track the active run's abort signal from `agent_start`. */
+	onAgentStart(signal: AbortSignal | undefined): void {
+		this.detachSignal();
+		if (!signal) return;
+		if (signal.aborted) {
+			this.aborting = true;
+			return;
+		}
+		const onAbort = () => {
+			this.aborting = true;
+		};
+		this.signal = signal;
+		this.onAbort = onAbort;
+		signal.addEventListener("abort", onAbort, { once: true });
+	}
+
+	/** Mark aborting if `agent_end` reports an aborted assistant message. */
+	onAgentEnd(aborted: boolean): void {
+		if (aborted) this.aborting = true;
+	}
+
+	/** Clear the aborting window and flush deferred messages for the current session. */
+	onAgentSettled(): void {
+		this.detachSignal();
+		this.aborting = false;
+		const pending = this.deferred.splice(0);
+		for (const item of pending) {
+			if (item.sessionId !== this.sessionId) continue;
+			try {
+				this.sendNow(item.message, item.options);
+			} catch {
+				// The session runtime may already be gone.
+			}
+		}
+	}
+
+	send(message: CompletionMessage, options: { deliverAs?: "steer"; triggerTurn: boolean }): void {
+		if (this.aborting && options.triggerTurn) {
+			this.deferred.push({ sessionId: this.sessionId, message, options });
+			return;
+		}
+		this.sendNow(message, options);
+	}
+
+	private detachSignal(): void {
+		if (this.signal && this.onAbort) {
+			this.signal.removeEventListener("abort", this.onAbort);
+		}
+		this.signal = undefined;
+		this.onAbort = undefined;
+	}
+}
+
 export interface SessionBinding {
 	sessionId: string;
 	scratchpad: string;

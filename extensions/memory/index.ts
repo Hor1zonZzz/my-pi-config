@@ -5,7 +5,7 @@
  *   is frozen at session start (and refreshed after compaction) so the injected bytes do not change
  *   mid-session and prompt caches keep hitting.
  * - Active memory: the `memory` tool (Anthropic memory tool commands) over /memories.
- * - Dream: DeepSeek Flash folds the last three days' raw sessions into the notes and tidies them, on demand or
+ * - Dream: DeepSeek Flash folds the last 14 days' raw sessions into the notes and tidies them, on demand or
  *   daily, in a detached worker process (dream-worker.ts) that keeps running after every Pi session closes.
  * - /memory: a SettingsList panel for the switches, notes, dreams, and call history.
  */
@@ -15,7 +15,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { pruneCalls, pruneDreamSessions, readCalls } from "./call-log.ts";
-import { DREAM_INTERVAL_MS, DREAM_MIN_NEW_SESSIONS, dreamSince } from "./dream.ts";
+import {
+	auditNotes,
+	DREAM_INTERVAL_MS,
+	type DreamMode,
+	dreamSince,
+	formatHealthSummary,
+	HYGIENE_COOLDOWN_MS,
+	needsHygienePass,
+	ORGANIZE_INTERVAL_MS,
+	shouldAutoFullDream,
+} from "./dream.ts";
 import { isDreamRunning, pendingReport, readDreamStatus, WORKER_LOG, writeDreamStatus } from "./dream-status.ts";
 import type { WorkerArgs } from "./dream-worker.ts";
 import { createMemoryTool, MEMORY_TOOL } from "./memory-tool.ts";
@@ -86,6 +96,8 @@ export default function memoryExtension(pi: ExtensionAPI) {
 	pi.registerTool(
 		createMemoryTool({
 			notes: () => (config?.enabled ? notes : undefined),
+			sessionDir: () => sessionDir || undefined,
+			currentSession: () => sessionId || undefined,
 			offMessage: "Memory is off for this project. The user can turn it on with /memory.",
 			onWrite: () => void recount(),
 		}),
@@ -101,7 +113,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 	};
 
 	/** Starts the detached dream worker. The result is not announced; the next session start reports it. */
-	async function runDream(ctx: ExtensionContext, trigger: "manual" | "auto"): Promise<void> {
+	async function runDream(ctx: ExtensionContext, trigger: "manual" | "auto", mode: DreamMode = "full"): Promise<void> {
 		if (!dir || !notes) return;
 		if (isDreamRunning(await readDreamStatus(dir))) {
 			if (trigger === "manual") notify("Dream 已经在后台运行。");
@@ -126,6 +138,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 			sessionDir,
 			session: sessionId,
 			trigger,
+			mode,
 			provider: DREAM_PROVIDER,
 			model: DREAM_MODEL,
 		};
@@ -172,16 +185,27 @@ export default function memoryExtension(pi: ExtensionAPI) {
 				);
 				return;
 			}
-			const [calls, log, fresh] = await Promise.all([
+			const [calls, log, fresh, localAudit] = await Promise.all([
 				readCalls(dir),
 				readLog(dir),
 				sessionsSince(sessionDir, dreamSince(cfg.lastDreamAt), sessionId),
+				auditNotes(notes, projectDir, { localOnly: true }),
 			]);
 			const memDir = dir;
 			const memNotes = notes;
 			await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
 				createMemoryPanel(
-					{ project, dir: memDir, config: cfg, notes: currentNotes, calls, newSessions: fresh.length, dreamRunning, log },
+					{
+						project,
+						dir: memDir,
+						config: cfg,
+						notes: currentNotes,
+						calls,
+						newSessions: fresh.length,
+						dreamRunning,
+						log,
+						healthSummary: formatHealthSummary(localAudit),
+					},
 					{
 						setEnabled: async (value) => {
 							await updateConfig({ enabled: value });
@@ -196,7 +220,8 @@ export default function memoryExtension(pi: ExtensionAPI) {
 							await appendLog(memDir, `user deleted ${note.name}`);
 							await recount();
 						},
-						runDream: () => void runDream(ctx, "manual"),
+						runDream: () => void runDream(ctx, "manual", "full"),
+						runOrganize: () => void runDream(ctx, "manual", "organize-only"),
 						stopDream: () => void stopDream(),
 					},
 					tui,
@@ -239,9 +264,22 @@ export default function memoryExtension(pi: ExtensionAPI) {
 		}
 		if (report) notify(report, /失败|中途退出/.test(report) ? "warning" : "info");
 		if (dreamRunning || !config.enabled || !config.dreamAuto) return;
-		if (Date.now() - (config.lastDreamAt ?? 0) < DREAM_INTERVAL_MS) return;
-		const fresh = await sessionsSince(sessionDir, dreamSince(config.lastDreamAt), sessionId);
-		if (fresh.length >= DREAM_MIN_NEW_SESSIONS) void runDream(ctx, "auto");
+		const now = Date.now();
+		if (now - (config.lastDreamAt ?? 0) >= DREAM_INTERVAL_MS) {
+			const fresh = await sessionsSince(sessionDir, dreamSince(config.lastDreamAt, now), sessionId);
+			if (shouldAutoFullDream(config.lastDreamAt, fresh, now)) {
+				void runDream(ctx, "auto", "full");
+				return;
+			}
+		}
+		if (noteCount === 0) return;
+		const lastOrg = config.lastOrganizeAt ?? config.lastDreamAt ?? 0;
+		if (now - lastOrg >= ORGANIZE_INTERVAL_MS) {
+			void runDream(ctx, "auto", "organize-only");
+		} else if (now - lastOrg >= HYGIENE_COOLDOWN_MS) {
+			const localAudit = await auditNotes(notes, projectDir, { localOnly: true });
+			if (needsHygienePass(localAudit)) void runDream(ctx, "auto", "organize-only");
+		}
 	});
 
 	pi.on("before_agent_start", (event) => {

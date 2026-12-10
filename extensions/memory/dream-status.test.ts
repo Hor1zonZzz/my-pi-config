@@ -48,6 +48,7 @@ test("summaries name the outcome", () => {
 		organizeFailed: false,
 	};
 	assert.match(summarize(done), /读取 5 个会话 · 新增 5 · 修改 1/);
+	assert.match(summarize({ ...done, mode: "organize-only", sessions: 0, repairTriggered: true }), /上次整理完成（含返工） · 新增 5 · 修改 1/);
 	assert.match(summarize({ ...done, status: "error", reason: "timeout" }), /失败：timeout/);
 	assert.match(summarize({ ...done, status: "aborted" }), /被停止/);
 });

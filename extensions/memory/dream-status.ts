@@ -68,8 +68,13 @@ export function summarize(result: DreamResult): string {
 		case "aborted":
 			return "上次 Dream 被停止，这些会话下次会重新读取。";
 		case "nothing":
-			return "上次 Dream：上次整理之后（最近 3 天内）没有新会话。";
+			return result.mode === "organize-only"
+				? "上次整理：当前没有可整理的笔记。"
+				: "上次 Dream：上次整理之后（最近 14 天内）没有新会话。";
 		default:
-			return `上次 Dream 完成：读取 ${result.sessions} 个会话${result.organizeFailed ? "，整理失败" : ""} · 新增 ${result.created} · 修改 ${result.updated} · 删除 ${result.deleted}`;
+			if (result.mode === "organize-only") {
+				return `上次整理完成${result.organizeFailed ? "（整理失败）" : ""}${result.repairTriggered ? "（含返工）" : ""} · 新增 ${result.created} · 修改 ${result.updated} · 删除 ${result.deleted}`;
+			}
+			return `上次 Dream 完成：读取 ${result.sessions} 个会话${result.organizeFailed ? "，整理失败" : ""}${result.repairTriggered ? "（含返工）" : ""} · 新增 ${result.created} · 修改 ${result.updated} · 删除 ${result.deleted}`;
 	}
 }

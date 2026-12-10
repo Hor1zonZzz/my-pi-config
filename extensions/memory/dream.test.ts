@@ -4,7 +4,19 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { readCalls } from "./call-log.ts";
-import { type AgentRun, type AgentTask, DREAM_WINDOW_MS, type DreamAgents, dream, dreamSince, findStaleRepoPaths, WORK_DIR } from "./dream.ts";
+import {
+	type AgentRun,
+	type AgentTask,
+	DREAM_LOW_FREQ_INTERVAL_MS,
+	DREAM_SUBSTANTIVE_SESSION_BYTES,
+	DREAM_WINDOW_MS,
+	type DreamAgents,
+	dream,
+	dreamSince,
+	findStaleRepoPaths,
+	shouldAutoFullDream,
+	WORK_DIR,
+} from "./dream.ts";
 import { listNotes, writeNote } from "./store.ts";
 import { executeMemoryCommand } from "./tool.ts";
 
@@ -162,20 +174,47 @@ test("the analyzer gets a byte-identical copy of the raw session file", async (t
 	assert.equal(copy, original);
 });
 
-test("only sessions from the last three days are read, even after a long gap", async (t) => {
+test("only sessions from the last 14 days are read, even after a long gap", async (t) => {
 	const s = await setup(t);
 	const day = 24 * 60 * 60;
-	await s.addSession("old", -5 * day, "a week-old session");
+	await s.addSession("ancient", -20 * day, "three-week-old session");
+	await s.addSession("week-old", -6 * day, "week-old session inside 14-day window");
 	await s.addSession("recent", 100, "yesterday's session");
 	const seen: AgentTask[] = [];
 	const result = await dream(input(s, agents(s.notes, async () => {}, async () => {}, seen), 0));
 	assert.deepEqual(
 		seen.filter((task) => task.role === "analyze").map((task) => task.transcripts?.map((t) => t.session)),
-		[["recent"]],
+		[["week-old", "recent"]],
 	);
 	assert.equal(result.readUntil, at(100));
 	assert.equal(dreamSince(undefined, NOW.getTime()), NOW.getTime() - DREAM_WINDOW_MS);
 	assert.equal(dreamSince(at(100), NOW.getTime()), at(100));
+});
+
+test("shouldAutoFullDream preserves daily >=3 cadence and adds weekly low-frequency fallback", () => {
+	const now = NOW.getTime();
+	const dayMs = 24 * 60 * 60 * 1000;
+	const tiny = (ageDays: number) => ({ path: "/s/a.jsonl", id: "a", mtimeMs: now - ageDays * dayMs, size: 512 });
+	const big = (ageDays: number) => ({
+		path: "/s/b.jsonl",
+		id: "b",
+		mtimeMs: now - ageDays * dayMs,
+		size: DREAM_SUBSTANTIVE_SESSION_BYTES,
+	});
+
+	// Under 24h cooldown: never runs.
+	assert.equal(shouldAutoFullDream(now - 12 * 3600 * 1000, [big(0.1), big(0.2), big(0.3)], now), false);
+	// Regular cadence: >= 24h and >= 3 sessions.
+	assert.equal(shouldAutoFullDream(now - 2 * dayMs, [tiny(1), tiny(0.5), tiny(0.1)], now), true);
+	// Under 7d and < 3 sessions: waits.
+	assert.equal(shouldAutoFullDream(now - 3 * dayMs, [big(1)], now), false);
+	// Low-frequency fallback: >= 7d since lastDreamAt and >= 1 substantive session.
+	assert.equal(shouldAutoFullDream(now - DREAM_LOW_FREQ_INTERVAL_MS, [big(2)], now), true);
+	// Tiny empty sessions do not trigger the low-frequency fallback.
+	assert.equal(shouldAutoFullDream(now - 10 * dayMs, [tiny(2)], now), false);
+	// Brand-new project (no lastDreamAt): does not spam on 1 fresh session, but triggers once a substantive session is >= 7d old.
+	assert.equal(shouldAutoFullDream(undefined, [big(1)], now), false);
+	assert.equal(shouldAutoFullDream(undefined, [big(8)], now), true);
 });
 
 test("findStaleRepoPaths flags missing repo files and passes hints to organizer without false positives", async (t) => {
@@ -203,5 +242,64 @@ test("findStaleRepoPaths flags missing repo files and passes hints to organizer 
 	const seen: AgentTask[] = [];
 	await dream({ ...input(s, agents(s.notes, async () => {}, async () => {}, seen)), projectDir: repo });
 	const orgTask = seen.find((task) => task.role === "organize");
-	assert.deepEqual(orgTask?.stalePaths, [{ note: "ui.md", paths: ["frontend/components/legacy.tsx"] }]);
+	assert.deepEqual(orgTask?.audit?.stalePaths, [{ note: "ui.md", paths: ["frontend/components/legacy.tsx"] }]);
+});
+
+test("organize-only mode audits and tidies notes without requiring new sessions", async (t) => {
+	const s = await setup(t);
+	// Empty notes returns nothing
+	assert.equal((await dream({ ...input(s, agents(s.notes, async () => {})), mode: "organize-only" })).status, "nothing");
+
+	await writeNote(s.notes, "a.md", { name: "a", description: "note a", type: "project" }, "old text");
+	const seen: AgentTask[] = [];
+	const result = await dream({
+		...input(
+			s,
+			agents(
+				s.notes,
+				async () => assert.fail("analyzer should not run in organize-only mode"),
+				async (_task, _transcript, notes) => {
+					await executeMemoryCommand(notes, { command: "str_replace", path: "/memories/a.md", old_str: "old text", new_str: "new text" });
+				},
+				seen,
+			),
+		),
+		mode: "organize-only",
+	});
+	assert.equal(result.status, "done");
+	assert.equal(result.mode, "organize-only");
+	assert.equal(result.sessions, 0);
+	assert.equal(result.updated, 1);
+	assert.equal(result.repairTriggered, false);
+	assert.deepEqual(seen.map((t) => t.role), ["organize"]);
+});
+
+test("post-organize hard gate triggers at most one targeted organize-repair pass", async (t) => {
+	const s = await setup(t);
+	await writeNote(s.notes, "huge.md", { name: "huge", description: "too big", type: "project" }, "x".repeat(3200));
+	const seen: AgentTask[] = [];
+	const result = await dream({
+		...input(
+			s,
+			agents(
+				s.notes,
+				async () => {},
+				async (task, _transcript, notes) => {
+					if (task.role === "organize-repair") {
+						await executeMemoryCommand(notes, {
+							command: "create",
+							path: "/memories/huge.md",
+							file_text: "---\nname: huge\ndescription: trimmed\ntype: project\n---\n\ncompact summary\n",
+						});
+					}
+				},
+				seen,
+			),
+		),
+		mode: "organize-only",
+	});
+	assert.equal(result.status, "done");
+	assert.equal(result.repairTriggered, true);
+	assert.deepEqual(seen.map((t) => t.role), ["organize", "organize-repair"]);
+	assert.equal(result.postAudit?.oversizedNotes.length, 0);
 });

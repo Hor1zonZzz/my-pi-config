@@ -13,7 +13,7 @@
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { dream } from "./dream.ts";
+import { type DreamMode, dream } from "./dream.ts";
 import { type DreamStatus, failureSummary, summarize, writeDreamStatus } from "./dream-status.ts";
 import { acquireDreamLock, readConfig, writeConfig } from "./store.ts";
 
@@ -27,6 +27,7 @@ export interface WorkerArgs {
 	/** The session that started the worker: left out of the review, and used to attribute calls. */
 	session: string;
 	trigger: "manual" | "auto";
+	mode?: DreamMode;
 	provider: string;
 	model: string;
 }
@@ -64,7 +65,8 @@ async function main(): Promise<void> {
 	process.on("SIGHUP", () => {});
 	try {
 		await writeDreamStatus(args.dir, status);
-		log(`dream started (${args.trigger}) for ${args.dir}`);
+		const mode = args.mode ?? "full";
+		log(`dream started (${args.trigger}, ${mode}) for ${args.dir}`);
 		const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
 		const { createDreamAgents } = await import("./dream-agent.ts");
 		const runtime = await ModelRuntime.create({ authPath: join(args.agentDir, "auth.json"), modelsPath: join(args.agentDir, "models.json") });
@@ -81,7 +83,8 @@ async function main(): Promise<void> {
 			model: flash,
 			unavailable,
 		});
-		const since = (await readConfig(args.dir)).lastDreamAt ?? 0;
+		const cfg = await readConfig(args.dir);
+		const since = cfg.lastDreamAt ?? 0;
 		const result = await dream({
 			dir: args.dir,
 			notes: args.notes,
@@ -89,12 +92,21 @@ async function main(): Promise<void> {
 			sessionDir: args.sessionDir,
 			session: args.session,
 			since,
+			mode,
 			agents,
 			signal: controller.signal,
 		});
+		const nextCfg = { ...(await readConfig(args.dir)) };
+		let cfgChanged = false;
 		if (result.readUntil !== undefined && result.readUntil > since) {
-			await writeConfig(args.dir, { ...(await readConfig(args.dir)), lastDreamAt: result.readUntil });
+			nextCfg.lastDreamAt = result.readUntil;
+			cfgChanged = true;
 		}
+		if (result.status === "done" && !result.organizeFailed) {
+			nextCfg.lastOrganizeAt = Date.now();
+			cfgChanged = true;
+		}
+		if (cfgChanged) await writeConfig(args.dir, nextCfg);
 		const summary = summarize(result);
 		log(summary);
 		await writeDreamStatus(args.dir, { ...status, state: result.status, finishedAt: Date.now(), summary });

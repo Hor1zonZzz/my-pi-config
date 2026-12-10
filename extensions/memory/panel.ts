@@ -21,6 +21,8 @@ export interface PanelData {
 	newSessions: number;
 	dreamRunning: boolean;
 	log: string[];
+	/** One-line deterministic local health status (oversized/stale/overlap/non-English). */
+	healthSummary?: string;
 }
 
 export interface PanelActions {
@@ -29,6 +31,8 @@ export interface PanelActions {
 	deleteNote(note: NoteInfo): Promise<void>;
 	/** Starts the detached dream worker; its result is reported when a later session starts. */
 	runDream(): void;
+	/** Starts an organize-only hygiene pass without waiting for new sessions. */
+	runOrganize(): void;
 	/** Stops the running dream worker. */
 	stopDream(): void;
 }
@@ -237,9 +241,19 @@ export function createMemoryPanel(
 			submenu: (value, close) => {
 				let auto = data.config.dreamAuto;
 				let started = false;
-				const rows: Row[] = [
-					data.dreamRunning
-						? {
+				const autoRow: Row = {
+					label: "每天自动",
+					value: auto ? ON : OFF,
+					open: () => {
+						auto = !auto;
+						autoRow.value = auto ? ON : OFF;
+						void actions.setDreamAuto(auto);
+						return undefined;
+					},
+				};
+				const rows: Row[] = data.dreamRunning
+					? [
+							{
 								label: "停止运行",
 								value: "运行中",
 								open: () => {
@@ -247,8 +261,10 @@ export function createMemoryPanel(
 									rows[0].value = "已停止";
 									return undefined;
 								},
-							}
-						: {
+							},
+						]
+					: [
+							{
 								label: "立即运行",
 								value: `${data.newSessions} 个新会话`,
 								open: () => {
@@ -260,18 +276,20 @@ export function createMemoryPanel(
 									return undefined;
 								},
 							},
-					{
-						label: "每天自动",
-						value: auto ? ON : OFF,
-						open: () => {
-							auto = !auto;
-							rows[1].value = auto ? ON : OFF;
-							void actions.setDreamAuto(auto);
-							return undefined;
-						},
-					},
-					{ label: "查看 log.md", value: `${data.log.length} 行`, open: () => view("log.md", data.log.join("\n") || "（空）") },
-				];
+							{
+								label: "仅整理笔记",
+								value: data.healthSummary ?? "预算/漂移/合并",
+								open: () => {
+									if (!started) {
+										started = true;
+										actions.runOrganize();
+										rows[1].value = "已在后台启动";
+									}
+									return undefined;
+								},
+							},
+						];
+				rows.push(autoRow, { label: "查看 log.md", value: `${data.log.length} 行`, open: () => view("log.md", data.log.join("\n") || "（空）") });
 				return list("Dream", rows, "↑↓ 移动 · Enter 执行 · Esc 返回", () => close(started ? "运行中" : value));
 			},
 		},

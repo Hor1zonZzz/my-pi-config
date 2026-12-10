@@ -1,25 +1,24 @@
 /**
  * Dream agents: the analyzer and the organizer are each their own Pi session (Pi SDK `createAgentSession`) on
- * DeepSeek Flash with high thinking, like the cookbook's transcript-analyzer and memory-organizer.
+ * DeepSeek Flash with high thinking.
  *
- * The session loads no discovered extensions, skills, prompt templates, or context files: the full
- * memory extension would inject itself and start dreams inside the dream.
- * It runs in the dream's work directory with Pi's base tools; the prompt keeps it to the notes and the
- * session copies, not the project. One inline extension adds the `memory` tool (the way to change notes;
- * create never overwrites) and maps /memories paths given to
- * read/grep/find/ls onto the notes directory. Its session files go to <memory>/dreams/, never
- * to the project's session directory, so later dreams do not review dreams.
+ * - Analyzer uses `read`, `bash`, `grep`, `find`, `ls`, and `memory` (`overwrite: true, reportBudget: false`)
+ *   so it can inspect JSONL session copies with `jq` while all note writes go through `memory` without byte-golfing.
+ * - Organizer and Repair use ONLY `read`, `grep`, `ls`, and `memory` (`overwrite: true, reportBudget: true`),
+ *   preventing `bash wc -c` loops and direct disk writes; every `memory` write reports exact byte/budget status.
  */
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { CallUsage } from "./call-log.ts";
 import type { AgentRun, AgentTask, DreamAgents } from "./dream.ts";
 import { createMemoryTool, MEMORY_TOOL } from "./memory-tool.ts";
-import { ANALYZER_AGENT_PROMPT, agentPrompt, analyzeTask, ORGANIZER_AGENT_PROMPT, organizeTask } from "./prompts.ts";
+import { ANALYZER_AGENT_PROMPT, agentPrompt, analyzeTask, ORGANIZER_AGENT_PROMPT, organizeRepairTask, organizeTask } from "./prompts.ts";
 import { MEMORY_ROOT } from "./tool.ts";
 
-/** Pi's base tools, all of them. */
-export const BASE_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+/** Base tools for the analyzer (needs bash/jq for raw session JSONL files; no edit/write so notes always go through `memory`). */
+export const BASE_TOOLS = ["read", "bash", "grep", "find", "ls"] as const;
+/** Restricted toolset for organizer & repair passes: no bash/write/edit. */
+export const ORGANIZER_TOOLS = ["read", "grep", "ls"] as const;
 const PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 function addUsage(total: CallUsage | null, usage: unknown): CallUsage | null {
@@ -53,7 +52,7 @@ export function createDreamAgents(options: DreamAgentOptions): DreamAgents {
 			const analyzer = task.role === "analyze";
 
 			const inline = (pi: ExtensionAPI) => {
-				pi.registerTool(createMemoryTool({ notes: () => notes, options: { overwrite: false } }));
+				pi.registerTool(createMemoryTool({ notes: () => notes, options: { overwrite: true, reportBudget: !analyzer } }));
 				pi.on("tool_call", (event) => {
 					if (!PATH_TOOLS.has(event.toolName)) return undefined;
 					// Agents naturally reuse the memory tool's /memories paths with read/grep; map them to the notes directory.
@@ -83,7 +82,7 @@ export function createDreamAgents(options: DreamAgentOptions): DreamAgents {
 				model,
 				thinkingLevel: "high",
 				resourceLoader,
-				tools: [...BASE_TOOLS, MEMORY_TOOL],
+				tools: [...(analyzer ? BASE_TOOLS : ORGANIZER_TOOLS), MEMORY_TOOL],
 				sessionManager: SessionManager.create(task.workDir, options.dreamsDir),
 				settingsManager: SettingsManager.inMemory({ compaction: { enabled: true }, retry: { enabled: true, maxRetries: 2 } }),
 			});
@@ -98,7 +97,12 @@ export function createDreamAgents(options: DreamAgentOptions): DreamAgents {
 			signal.addEventListener("abort", onAbort, { once: true });
 			try {
 				if (signal.aborted) throw new Error("aborted");
-				await session.prompt(analyzer ? analyzeTask(task.transcripts ?? []) : organizeTask(task.stalePaths));
+				const promptText = analyzer
+					? analyzeTask(task.transcripts ?? [], task.repoDocSkillIndex)
+					: task.role === "organize-repair" && task.audit
+						? organizeRepairTask(task.audit)
+						: organizeTask(task.audit);
+				await session.prompt(promptText);
 				const last = [...session.messages].reverse().find((message) => message.role === "assistant") as
 					| { stopReason?: string; errorMessage?: string }
 					| undefined;

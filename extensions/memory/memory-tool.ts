@@ -19,11 +19,19 @@ export const memoryParameters = Type.Object({
 	insert_text: Type.Optional(Type.String({ description: "insert: text to insert" })),
 	old_path: Type.Optional(Type.String({ description: "rename: current path" })),
 	new_path: Type.Optional(Type.String({ description: "rename: new path" })),
+	query: Type.Optional(Type.String({ description: "search: space-separated keywords to search this project's past Pi sessions (all must match, case-insensitive)" })),
+	since: Type.Optional(Type.String({ description: "search: start of time window, e.g. '24h', '7d', '30d', 'all', or 'YYYY-MM-DD' (default '30d')" })),
+	until: Type.Optional(Type.String({ description: "search: optional end of time window, e.g. '7d' or 'YYYY-MM-DD'" })),
+	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "search: max matching sessions to return (default 8, max 20)" })),
 });
 
 export interface MemoryToolHooks {
 	/** The notes directory, or undefined when memory is off. */
 	notes(): string | undefined;
+	/** Optional project session directory for `search` over past Pi sessions. */
+	sessionDir?(): string | undefined;
+	/** Optional current session ID to exclude from `search`. */
+	currentSession?(): string | undefined;
 	options?: MemoryOptions;
 	/** Called after a command that changed the notes. */
 	onWrite?(): void;
@@ -35,13 +43,17 @@ export function createMemoryTool(hooks: MemoryToolHooks) {
 	return defineTool({
 		name: MEMORY_TOOL,
 		label: "Memory",
-		description: `Read and write this project's persistent memory directory /memories. Commands follow Anthropic's memory tool: view (a directory, or a file with optional view_range), ${createText}, str_replace, insert (after insert_line; 0 = top), delete, rename. Each note is one markdown file with frontmatter (name, description, type: user | feedback | project | reference) followed by the note. /memories/MEMORY.md is generated from the notes' frontmatter and cannot be edited.`,
+		description: `Read and write this project's persistent memory directory /memories, or search past Pi sessions of this project. Commands: view (a directory, or a file with optional view_range), ${createText}, str_replace, insert (after insert_line; 0 = top), delete, rename, and search (query + optional since/until/limit over raw past session history). Each note is one markdown file with frontmatter (name, description, type: user | feedback | project | reference) followed by the note. /memories/MEMORY.md is generated from the notes' frontmatter and cannot be edited.`,
 		promptSnippet: "Read and write this project's persistent memory (/memories)",
 		parameters: memoryParameters,
 		async execute(_toolCallId, params) {
 			const notes = hooks.notes();
 			if (!notes) throw new Error(hooks.offMessage ?? "Memory is off for this project.");
-			const result = await executeMemoryCommand(notes, params as MemoryParams, hooks.options);
+			const result = await executeMemoryCommand(notes, params as MemoryParams, {
+				...hooks.options,
+				sessionDir: hooks.sessionDir?.() ?? hooks.options?.sessionDir,
+				currentSession: hooks.currentSession?.() ?? hooks.options?.currentSession,
+			});
 			if (result.isError) throw new Error(result.text);
 			if (result.wrote) hooks.onWrite?.();
 			return { content: [{ type: "text", text: result.text }], details: { command: params.command } };

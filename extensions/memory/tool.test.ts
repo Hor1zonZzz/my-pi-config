@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ test("create, view, str_replace, insert, rename, delete", async (t) => {
 	const notes = await root(t);
 	const created = await executeMemoryCommand(notes, { command: "create", path: "/memories/a.md", file_text: "---\nname: a\ndescription: first\n---\n\nhello\nworld\n" });
 	assert.deepEqual([created.isError, created.wrote], [false, true]);
+	assert.match(created.text, /within \d+ B budget/);
 	assert.equal(await readFile(join(notes, "MEMORY.md"), "utf8"), "- [a](a.md) — first\n");
 
 	const dirView = await executeMemoryCommand(notes, { command: "view", path: "/memories" });
@@ -61,4 +62,49 @@ test("the generated index and the root are protected", async (t) => {
 		assert.equal(result.isError, true, JSON.stringify(params));
 		assert.equal(result.wrote, false);
 	}
+});
+
+test("reportBudget: false omits budget status and deleting the last note in a subdirectory prunes the empty dir", async (t) => {
+	const notes = await root(t);
+	const bigText = `---\nname: tooling/pi\ndescription: big\ntype: reference\n---\n\n${"x".repeat(3000)}\n`;
+	const created = await executeMemoryCommand(
+		notes,
+		{ command: "create", path: "/memories/tooling/pi.md", file_text: bigText },
+		{ overwrite: true, reportBudget: false },
+	);
+	assert.equal(created.isError, false);
+	assert.equal(created.text, "File created successfully at: /memories/tooling/pi.md");
+	const edited = await executeMemoryCommand(
+		notes,
+		{ command: "str_replace", path: "/memories/tooling/pi.md", old_str: "big", new_str: "bigger" },
+		{ reportBudget: false },
+	);
+	assert.doesNotMatch(edited.text, /budget/);
+
+	const deleted = await executeMemoryCommand(notes, { command: "delete", path: "/memories/tooling/pi.md" });
+	assert.equal(deleted.isError, false);
+	assert.deepEqual(await readdir(notes), ["MEMORY.md"]);
+});
+
+test("search command queries project sessionDir and rejects when sessionDir is absent", async (t) => {
+	const notes = await root(t);
+	const noDir = await executeMemoryCommand(notes, { command: "search", query: "hello" });
+	assert.equal(noDir.isError, true);
+	assert.match(noDir.text, /unavailable/);
+
+	const sessionDir = join(notes, "..", "sessions");
+	await mkdir(sessionDir, { recursive: true });
+	await writeFile(
+		join(sessionDir, "2026-12-10T01-00-00-000Z_abc.jsonl"),
+		JSON.stringify({ type: "message", message: { role: "user", content: "debug proxy 502 timeout" } }) + "\n",
+	);
+	const found = await executeMemoryCommand(
+		notes,
+		{ command: "search", query: "proxy 502", since: "7d", limit: 5 },
+		{ sessionDir },
+	);
+	assert.equal(found.isError, false);
+	assert.equal(found.wrote, false);
+	assert.match(found.text, /session abc/);
+	assert.match(found.text, /proxy 502 timeout/);
 });

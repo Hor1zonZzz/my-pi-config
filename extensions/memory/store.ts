@@ -28,6 +28,8 @@ export interface MemoryConfig {
 	dreamAuto: boolean;
 	/** Epoch ms of the newest session file the last completed dream read. */
 	lastDreamAt?: number;
+	/** Epoch ms of the last completed organize (full dream or organize-only). */
+	lastOrganizeAt?: number;
 }
 
 export const DEFAULT_CONFIG: MemoryConfig = { enabled: true, dreamAuto: true };
@@ -65,11 +67,13 @@ export function notesDir(dir: string): string {
 export async function readConfig(dir: string): Promise<MemoryConfig> {
 	try {
 		const raw = JSON.parse(await readFile(join(dir, "config.json"), "utf8")) as Partial<MemoryConfig>;
-		return {
+		const cfg: MemoryConfig = {
 			enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
 			dreamAuto: typeof raw.dreamAuto === "boolean" ? raw.dreamAuto : DEFAULT_CONFIG.dreamAuto,
-			lastDreamAt: typeof raw.lastDreamAt === "number" ? raw.lastDreamAt : undefined,
 		};
+		if (typeof raw.lastDreamAt === "number") cfg.lastDreamAt = raw.lastDreamAt;
+		if (typeof raw.lastOrganizeAt === "number") cfg.lastOrganizeAt = raw.lastOrganizeAt;
+		return cfg;
 	} catch {
 		return { ...DEFAULT_CONFIG };
 	}

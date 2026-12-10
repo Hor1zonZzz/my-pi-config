@@ -5,10 +5,21 @@
  */
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { INDEX_FILE, rebuildIndex } from "./store.ts";
+import { noteBudgets } from "./audit.ts";
+import { INDEX_FILE, parseNote, rebuildIndex } from "./store.ts";
+import { formatSearchResult, searchSessions } from "./transcript.ts";
+
+function sizeReport(text: string, reportBudget = true): string {
+	if (!reportBudget) return "";
+	const bytes = Buffer.byteLength(text);
+	const { meta } = parseNote(text);
+	const { soft } = noteBudgets(meta.type);
+	const status = bytes <= soft ? `within ${soft} B budget` : `OVER ${soft} B budget by +${bytes - soft} B`;
+	return ` (${bytes} bytes, ${text.length} chars — ${status})`;
+}
 
 export const MEMORY_ROOT = "/memories";
-export const MEMORY_COMMANDS = ["view", "create", "str_replace", "insert", "delete", "rename"] as const;
+export const MEMORY_COMMANDS = ["view", "create", "str_replace", "insert", "delete", "rename", "search"] as const;
 export type MemoryCommand = (typeof MEMORY_COMMANDS)[number];
 const VIEW_MAX_CHARS = 16_000;
 const FILE_MAX_BYTES = 100_000;
@@ -24,6 +35,10 @@ export interface MemoryParams {
 	insert_text?: string;
 	old_path?: string;
 	new_path?: string;
+	query?: string;
+	since?: string;
+	until?: string;
+	limit?: number;
 }
 
 export interface MemoryResult {
@@ -91,6 +106,14 @@ const fail = (text: string): MemoryResult => ({ text, isError: true, wrote: fals
 export interface MemoryOptions {
 	/** `create` on an existing file overwrites it (default) or fails, as in Anthropic's reference handler. */
 	overwrite?: boolean;
+	/** Append byte/budget status to write responses (default true; disabled for dream analyzer to prevent byte-golfing). */
+	reportBudget?: boolean;
+	/** Project's Pi session directory, enabling `search` over raw session history. */
+	sessionDir?: string;
+	/** Current running session ID, excluded from `search`. */
+	currentSession?: string;
+	/** Optional epoch ms override for deterministic tests. */
+	now?: number;
 }
 
 /** Commands on one notes directory run one at a time, so parallel agents in this process never interleave a read-modify-write. */
@@ -109,6 +132,23 @@ function serialized<T>(root: string, task: () => Promise<T>): Promise<T> {
 }
 
 export async function executeMemoryCommand(root: string, params: MemoryParams, options: MemoryOptions = {}): Promise<MemoryResult> {
+	if (params.command === "search") {
+		try {
+			if (!options.sessionDir) return fail("Error: Session search is unavailable in this context.");
+			const query = params.query ?? "";
+			const res = await searchSessions(options.sessionDir, {
+				query,
+				since: params.since,
+				until: params.until,
+				limit: params.limit,
+				excludeId: options.currentSession,
+				now: options.now,
+			});
+			return ok(formatSearchResult(query.trim(), res));
+		} catch (error) {
+			return fail(error instanceof Error ? error.message : String(error));
+		}
+	}
 	return serialized(root, async () => {
 		await mkdir(root, { recursive: true });
 		try {
@@ -139,7 +179,7 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			}
 			await mkdir(dirname(real), { recursive: true });
 			await writeFile(real, text, "utf8");
-			return ok(`File created successfully at: ${params.path}`, true);
+			return ok(`File created successfully at: ${params.path}${sizeReport(text, options.reportBudget)}`, true);
 		}
 		case "str_replace": {
 			const real = resolveMemoryPath(root, params.path);
@@ -164,7 +204,7 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			const snippetLines = updated.split("\n");
 			const from = Math.max(1, line - 3);
 			const snippet = snippetLines.slice(from - 1, line + 3 + (params.new_str ?? "").split("\n").length).join("\n");
-			return ok(`The memory file has been edited.\n${numbered(snippet, from)}`, true);
+			return ok(`The memory file has been edited.${sizeReport(updated, options.reportBudget)}\n${numbered(snippet, from)}`, true);
 		}
 		case "insert": {
 			const real = resolveMemoryPath(root, params.path);
@@ -176,8 +216,9 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 				return fail(`Error: Invalid \`insert_line\` parameter: ${lineNo}. It should be within the range of lines of the file: [0, ${lines.length}]`);
 			}
 			lines.splice(lineNo, 0, (params.insert_text ?? "").replace(/\n$/, ""));
-			await writeFile(real, lines.join("\n"), "utf8");
-			return ok(`The file ${params.path} has been edited.`, true);
+			const updated = lines.join("\n");
+			await writeFile(real, updated, "utf8");
+			return ok(`The file ${params.path} has been edited.${sizeReport(updated, options.reportBudget)}`, true);
 		}
 		case "delete": {
 			const real = resolveMemoryPath(root, params.path);
@@ -185,6 +226,7 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			if (isIndex(root, real)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes; delete notes instead`);
 			if (!(await kind(real))) return fail(`Error: The path ${params.path} does not exist`);
 			await rm(real, { recursive: true, force: true });
+			await pruneEmptyParent(root, real);
 			return ok(`Successfully deleted ${params.path}`, true);
 		}
 		case "rename": {
@@ -196,6 +238,7 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			if (await kind(to)) return fail(`Error: The destination ${params.new_path} already exists`);
 			await mkdir(dirname(to), { recursive: true });
 			await rename(from, to);
+			await pruneEmptyParent(root, from);
 			return ok(`Successfully renamed ${params.old_path} to ${params.new_path}`, true);
 		}
 		default:
@@ -230,6 +273,16 @@ async function view(root: string, params: MemoryParams): Promise<MemoryResult> {
 		body = `${body.slice(0, body.lastIndexOf("\n", VIEW_MAX_CHARS))}\n… (truncated; use view_range to read further)`;
 	}
 	return ok(`Here's the content of ${params.path} with line numbers:\n${body}`);
+}
+
+async function pruneEmptyParent(root: string, filePath: string): Promise<void> {
+	const base = resolve(root);
+	const parent = dirname(filePath);
+	if (parent === base || !parent.startsWith(base + sep)) return;
+	try {
+		const rest = await readdir(parent);
+		if (rest.length === 0) await rm(parent, { recursive: true, force: true });
+	} catch {}
 }
 
 async function listDir(root: string, dir: string, depth: number, rows: string[]): Promise<number> {

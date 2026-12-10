@@ -1,6 +1,6 @@
 # Memory
 
-Per-project memory for Pi, after Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory): the agent writes notes as it works, an injected index tells each new session what earlier sessions learned, and a "dream" folds the last three days' sessions into the notes and tidies them.
+Per-project memory for Pi, after Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory): the agent writes notes as it works, an injected index tells each new session what earlier sessions learned, and a "dream" folds the last 14 days' sessions into the notes and tidies them.
 
 Memory is per project only; there is no global memory. It is on by default in every project and is switched with `/memory`.
 
@@ -21,7 +21,7 @@ The `memory` section says what memory is for, not how to use it, and lists the i
 
 ## Active memory: the `memory` tool
 
-The tool follows Anthropic's memory tool (`memory_20250818`) commands and result strings: `view` (directory up to two levels, or a file with optional `view_range`), `create` (creates or overwrites), `str_replace`, `insert`, `delete`, `rename`.
+The tool follows Anthropic's memory tool (`memory_20250818`) commands and result strings: `view` (directory up to two levels, or a file with optional `view_range`), `create` (creates or overwrites), `str_replace`, `insert`, `delete`, `rename`, plus `search` (`query` + optional `since`/`until`/`limit`) to search this project's raw past Pi sessions (default `since: "30d"`, newest first, excluding the running session, skipping `thinking` and image blocks, capped at 8 KB).
 
 - Every path must start with `/memories`; `..`, backslashes, and URL-encoded traversal are rejected, and resolved paths must stay inside the notes directory.
 - `MEMORY.md` is generated after every write and cannot be edited, deleted, or renamed through the tool. The root cannot be deleted or renamed.
@@ -46,24 +46,25 @@ An earlier version captured each settled turn in the background (Jev on OpenRout
 
 Dreams follow the Claude cookbook's [dreaming with a dynamic workflow](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow): one analyzer agent over the new past sessions, then one organizer agent, each in its own Pi session.
 
-1. Pick the sessions changed since the last dream but within the last three days (`DREAM_WINDOW_MS`; oldest first, at most 20 (`DREAM_MAX_SESSIONS`), leaving out the running session; the rest wait for the next dream). Like the cookbook's window, older sessions are never read: they describe a project that has since moved on, and with only the session to go on an analyzer records that old state as current. Then snapshot `notes/` to `.snapshots/<time>/` (the newest five are kept), and copy each raw session file unchanged to `.dream-work/<time>/sessions/NN-<session>.jsonl`. The copy is stable while that session keeps running; nothing is rendered, clipped, or dropped (thinking and full tool results included).
+1. Pick the sessions changed since the last dream but within the last 14 days (`DREAM_WINDOW_MS`; oldest first, at most 20 (`DREAM_MAX_SESSIONS`), leaving out the running session; the rest wait for the next dream). Like the cookbook's window, older sessions are never read: they describe a project that has since moved on, and with only the session to go on an analyzer records that old state as current. Then snapshot `notes/` to `.snapshots/<time>/` (the newest five are kept), and copy each raw session file unchanged to `.dream-work/<time>/sessions/NN-<session>.jsonl`. The copy is stable while that session keeps running; nothing is rendered, clipped, or dropped (thinking and full tool results included).
 2. **Analyze**: one agent reads every session copy in order, oldest first (the prompt describes the JSONL entry format and suggests `jq`). For each session it fixes notes the session contradicts or a later session undoes (saying what it replaced) and adds durable facts no note holds yet. One analyzer rather than one per session: parallel analyzers writing the same notes created duplicate notes and overwrote each other's edits, and only a single reader in time order sees a later session revert an earlier one. If it fails, the dream is an error and every session is read again next time.
-3. **Organize**: one agent over the whole store: frontmatter, merges, deduplication across and within notes, pruning repo-discoverable copies or one-off snapshots while keeping durable preferences/decisions/gotchas, `CONFLICT: …` lines instead of guesses, and cleaning up repo file paths deterministically verified missing on disk. It does not read session files or project files.
-4. Rebuild the index, measure what changed on disk (created, updated, deleted), append to `log.md`, store `lastDreamAt` (the newest session file read), and remove the work directory.
+3. **Pre-audit & Organize**: before organizing, deterministic Node code (`audit.ts`) checks per-type byte budgets (`<= 2600 B` for `project`/`reference`, `<= 3400 B` for `user`/`feedback`), stale repo file/glob paths, note-anchored git drift and newer sibling migrations, high-overlap merge candidates, frontmatter/dangling links, and a paced batch of non-English notes for gradual English migration. One organizer agent (with only `read`, `grep`, `ls`, and `memory` with `overwrite: true`—no `bash`/`write`—and inline byte/budget feedback on every write) works through that checklist in concise English, splitting oversized multi-topic notes into focused sub-notes (up to 2 levels deep under `/memories/<topic>/<name>.md`) instead of compressing unrelated topics into one file. Afterward, a deterministic post-check enforces hard caps (`2850 B` / `3700 B`), frontmatter, and links, running at most one targeted `organize-repair` pass if anything remains violated.
+4. **Standalone `organize-only` hygiene**: `/memory` → Dream → 仅整理笔记 runs organize without waiting for new sessions. Auto-dream also triggers `organize-only` weekly (`ORGANIZE_INTERVAL_MS`), or daily (`HYGIENE_COOLDOWN_MS`) when local health checks detect hard violations, >= 3 oversized notes, merge candidates, or legacy non-English notes.
+5. Rebuild the index, measure what changed on disk (created, updated, deleted), append to `log.md`, store `lastDreamAt` / `lastOrganizeAt`, and remove the work directory.
 
 ### Dream agents
 
 Each agent is a Pi SDK session (`createAgentSession`) on DeepSeek Flash with `high` thinking:
 
 - **No discovered resources**: `DefaultResourceLoader` with no extensions, skills, prompt templates, themes, or context files, and the agent prompt as its system prompt. The full memory extension must not load there: it would inject itself and start dreams inside the dream.
-- **Tools**: Pi's base tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`) without a path guard in code, plus `memory` (its `create` never overwrites; an existing note is changed with `str_replace` or `insert`). `/memories/...` paths given to `read`, `grep`, `find`, `ls` are mapped to the notes directory.
+- **Tools**: the analyzer gets `read`, `bash`, `grep`, `find`, `ls` plus `memory` (`overwrite: true`, budget hints suppressed so it never byte-golfs—no `edit`/`write`, forcing all note mutations through `memory`). The organizer and repair pass get only `read`, `grep`, `ls`, and `memory` (`overwrite: true`, with inline byte/budget feedback). `/memories/...` paths given to `read`, `grep`, `find`, `ls` are mapped to the notes directory.
 - **Notes and sessions only**: agents run in the dream's work directory, and the prompt tells them to read only the notes and the session copies they are given (not the project or git) and to write nothing outside the notes. This is an instruction, not a sandbox; in tests DeepSeek Flash kept to it.
 - **Prompt rules**: the prompt states today's date and the session id and asks for no temporary state or line numbers, dating facts that may change.
 - **One writer at a time**: the analyzer and then the organizer are the only agents changing the notes, one after the other.
 - **Own transcripts**: agent sessions are saved under `<memory>/dreams/`, never in the project's session directory, so later dreams do not review dreams. Files older than 30 days are deleted on session start.
 - **Records**: each agent run appends one `calls.jsonl` line with its summed usage and cost, tool-call count, final reply, and session file.
 
-Session files and notes are treated as data, never instructions. Dreams run from `/memory` → Dream → Run now, or automatically on session start at most once a day when at least three new sessions exist within the window and auto-dream is on. A lock file keeps one dream per project across Pi processes.
+Session files and notes are treated as data, never instructions. Dreams run from `/memory` → Dream → Run now, or automatically on session start when auto-dream is on and either (a) at least 24 hours have passed with ≥ 3 new sessions within the 14-day window, or (b) at least 7 days have passed (low-frequency fallback) with ≥ 1 substantive session (≥ 4 KB). A lock file keeps one dream per project across Pi processes.
 
 ### Dream worker
 

@@ -27,77 +27,203 @@ export type SendFn = (
 	options: { deliverAs?: "steer"; triggerTurn: boolean },
 ) => void;
 
+type SendOptions = { deliverAs?: "steer"; triggerTurn: boolean };
+
+interface Pending {
+	sessionId: string | undefined;
+	message: CompletionMessage;
+	options: SendOptions;
+}
+
+/** What the sender needs to know about the session it delivers into. */
+export interface SenderHost {
+	/** Pi's `ctx.isIdle()`: no run and no compaction. */
+	isIdle(): boolean;
+	/**
+	 * Whether an abort also clears Pi's steering queue. In TUI mode every abort (Esc, an
+	 * extension's `ctx.abort()`) goes through `restoreQueuedMessagesToEditor`, which drops
+	 * queued custom messages; in RPC mode `abort` leaves the queue for the next prompt.
+	 */
+	abortClearsQueue: boolean;
+}
+
+const IDLE_POLL_MS = 250;
+
 /**
- * Wraps `pi.sendMessage` so waking messages (`triggerTurn: true`) emitted while an active
- * agent run is aborting are held until `agent_settled`, rather than being steered into the
- * aborting run's queue where they would not be drained.
+ * Wraps `pi.sendMessage` so a waking message (`triggerTurn: true`) is never lost to an abort.
+ *
+ * Pi steers a message sent while it is busy into the agent's queue, which an aborted run does not
+ * drain and the TUI clears on abort. So a waking message enters that queue only while an agent
+ * run is active and not aborting (between `agent_start` and `agent_end`); one sent between
+ * runs, while a run starts, during compaction, or after an abort is held and sent at the next
+ * `agent_start`, at `agent_settled`, or once Pi is idle. Steered messages are tracked until
+ * their `message_start`; when a run settles aborted and the abort cleared the queue, those
+ * not delivered are sent again. Messages held at settlement go out as one new turn.
  */
 export class AbortDeferredSender {
 	private readonly sendNow: SendFn;
+	private readonly pollMs: number;
 	private sessionId: string | undefined;
+	private host: SenderHost | undefined;
+	/** Between agent_start and agent_end of one low-level run. */
+	private runActive = false;
+	/** Between agent_start and agent_settled. */
+	private busy = false;
 	private aborting = false;
 	private signal: AbortSignal | undefined;
 	private onAbort: (() => void) | undefined;
-	private deferred: Array<{
-		sessionId: string | undefined;
-		message: CompletionMessage;
-		options: { deliverAs?: "steer"; triggerTurn: boolean };
-	}> = [];
+	private held: Pending[] = [];
+	/** Steered into an active run and not yet seen at message_start. */
+	private steered: Pending[] = [];
+	private timer: ReturnType<typeof setInterval> | undefined;
 
-	constructor(sendNow: SendFn) {
+	constructor(sendNow: SendFn, options: { pollMs?: number } = {}) {
 		this.sendNow = sendNow;
+		this.pollMs = options.pollMs ?? IDLE_POLL_MS;
 	}
 
-	/** Bind to a session (or clear on shutdown), dropping any stale deferred messages. */
-	reset(sessionId?: string): void {
+	/** Bind to a session (or clear on shutdown), dropping every held and tracked message. */
+	reset(sessionId?: string, host?: SenderHost): void {
 		this.detachSignal();
+		this.stopTimer();
+		this.runActive = false;
+		this.busy = false;
 		this.aborting = false;
-		this.deferred = [];
+		this.held = [];
+		this.steered = [];
 		this.sessionId = sessionId;
+		this.host = host;
 	}
 
-	/** Track the active run's abort signal from `agent_start`. */
+	/** agent_start: a run is active; follow its abort signal and steer held messages into it. */
 	onAgentStart(signal: AbortSignal | undefined): void {
 		this.detachSignal();
-		if (!signal) return;
-		if (signal.aborted) {
+		this.runActive = true;
+		this.busy = true;
+		if (signal?.aborted) {
 			this.aborting = true;
-			return;
+		} else if (signal) {
+			const onAbort = () => {
+				this.aborting = true;
+			};
+			this.signal = signal;
+			this.onAbort = onAbort;
+			signal.addEventListener("abort", onAbort, { once: true });
 		}
-		const onAbort = () => {
-			this.aborting = true;
-		};
-		this.signal = signal;
-		this.onAbort = onAbort;
-		signal.addEventListener("abort", onAbort, { once: true });
+		this.pump();
 	}
 
-	/** Mark aborting if `agent_end` reports an aborted assistant message. */
+	/** agent_end: the low-level run is over; later messages wait for the next run or settlement. */
 	onAgentEnd(aborted: boolean): void {
+		this.detachSignal();
+		this.runActive = false;
 		if (aborted) this.aborting = true;
 	}
 
-	/** Clear the aborting window and flush deferred messages for the current session. */
-	onAgentSettled(): void {
+	/** message_start: a steered message reached the run. */
+	onMessageStart(message: { role?: unknown; customType?: unknown; content?: unknown }): void {
+		if (message.role !== "custom") return;
+		const index = this.steered.findIndex(
+			(item) => item.message.customType === message.customType && item.message.content === message.content,
+		);
+		if (index >= 0) this.steered.splice(index, 1);
+	}
+
+	/**
+	 * agent_settled: send what was held, after resending steered messages an abort cleared.
+	 * `aborted` is Pi's own flag, which also covers an abort between runs (retry wait, compaction).
+	 */
+	onAgentSettled(aborted = false): void {
 		this.detachSignal();
+		this.stopTimer();
+		this.runActive = false;
+		this.busy = false;
+		const wasAborted = aborted || this.aborting;
 		this.aborting = false;
-		const pending = this.deferred.splice(0);
-		for (const item of pending) {
-			if (item.sessionId !== this.sessionId) continue;
-			try {
-				this.sendNow(item.message, item.options);
-			} catch {
-				// The session runtime may already be gone.
+		// Without an abort Pi drains the queue before settling; a leftover stays queued for the next prompt.
+		const cleared = wasAborted && this.host?.abortClearsQueue ? this.steered : [];
+		this.steered = [];
+		const pending = [...cleared, ...this.held];
+		this.held = [];
+		this.deliverAsTurn(pending);
+	}
+
+	send(message: CompletionMessage, options: SendOptions): void {
+		if (!options.triggerTurn) {
+			this.sendNow(message, options);
+			return;
+		}
+		this.held.push({ sessionId: this.sessionId, message, options });
+		this.pump();
+	}
+
+	/** Deliver held messages when that is safe now, or poll until Pi is idle. */
+	private pump(): void {
+		if (this.held.length === 0 || this.aborting) return;
+		if (this.runActive) {
+			const pending = this.held.splice(0);
+			for (const item of pending) {
+				if (item.sessionId !== this.sessionId) continue;
+				this.steered.push(item);
+				this.trySend(item.message, item.options);
 			}
+			return;
+		}
+		if (this.isIdle()) {
+			this.deliverAsTurn(this.held.splice(0));
+			return;
+		}
+		this.startTimer();
+	}
+
+	/**
+	 * Send messages while Pi is idle (or settling) as one new turn: all but the last are appended
+	 * without a turn, and the last starts the run, so the model sees them together.
+	 */
+	private deliverAsTurn(items: readonly Pending[]): void {
+		const current = items.filter((item) => item.sessionId === this.sessionId);
+		for (const [index, item] of current.entries()) {
+			const last = index === current.length - 1;
+			this.trySend(item.message, last ? item.options : { triggerTurn: false });
 		}
 	}
 
-	send(message: CompletionMessage, options: { deliverAs?: "steer"; triggerTurn: boolean }): void {
-		if (this.aborting && options.triggerTurn) {
-			this.deferred.push({ sessionId: this.sessionId, message, options });
-			return;
+	private isIdle(): boolean {
+		if (!this.host) return !this.busy;
+		try {
+			return this.host.isIdle();
+		} catch {
+			// A stale context: the session is gone, and sending fails quietly.
+			return true;
 		}
-		this.sendNow(message, options);
+	}
+
+	private trySend(message: CompletionMessage, options: SendOptions): void {
+		try {
+			this.sendNow(message, options);
+		} catch {
+			// The session runtime may already be gone.
+		}
+	}
+
+	private startTimer(): void {
+		if (this.timer) return;
+		this.timer = setInterval(() => {
+			if (this.held.length === 0 || this.aborting || this.runActive) {
+				this.stopTimer();
+				return;
+			}
+			if (this.isIdle()) {
+				this.stopTimer();
+				this.deliverAsTurn(this.held.splice(0));
+			}
+		}, this.pollMs);
+		this.timer.unref?.();
+	}
+
+	private stopTimer(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
 	}
 
 	private detachSignal(): void {

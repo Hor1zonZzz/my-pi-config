@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AbortDeferredSender, type CompletionMessage } from "./process.ts";
+import { AbortDeferredSender, type CompletionMessage, type SenderHost } from "./process.ts";
 
 function makeMessage(id: string): CompletionMessage {
 	return {
@@ -11,70 +11,159 @@ function makeMessage(id: string): CompletionMessage {
 	};
 }
 
-test("AbortDeferredSender sends immediately when idle or during a normal run", () => {
-	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
-	const sender = new AbortDeferredSender((message, options) => {
-		sent.push({ content: message.content, triggerTurn: options.triggerTurn });
-	});
-	sender.reset("s1");
+const WAKE = { deliverAs: "steer", triggerTurn: true } as const;
 
-	sender.send(makeMessage("bg-1"), { deliverAs: "steer", triggerTurn: true });
-	const controller = new AbortController();
-	sender.onAgentStart(controller.signal);
-	sender.send(makeMessage("bg-2"), { deliverAs: "steer", triggerTurn: true });
-	sender.onAgentSettled();
+type Sent = { content: string; triggerTurn: boolean };
+
+/** A sender over a fake Pi whose idleness the test controls. */
+function setup(host: Partial<SenderHost> = {}) {
+	const sent: Sent[] = [];
+	let idle = true;
+	const sender = new AbortDeferredSender(
+		(message, options) => {
+			sent.push({ content: message.content, triggerTurn: options.triggerTurn });
+		},
+		{ pollMs: 5 },
+	);
+	sender.reset("s1", { isIdle: () => idle, abortClearsQueue: true, ...host });
+	return {
+		sent,
+		sender,
+		setIdle(value: boolean) {
+			idle = value;
+		},
+	};
+}
+
+/** What Pi emits when a steered or starting message reaches the run. */
+function delivered(id: string) {
+	const message = makeMessage(id);
+	return { role: "custom", customType: message.customType, content: message.content };
+}
+
+test("sends at once when idle, steers during an active run, and passes quiet reports through", () => {
+	const { sent, sender, setIdle } = setup();
+	sender.send(makeMessage("bg-1"), WAKE);
+	setIdle(false);
+	sender.onAgentStart(new AbortController().signal);
+	sender.send(makeMessage("bg-2"), WAKE);
+	sender.send(makeMessage("bg-quiet"), { triggerTurn: false });
+	sender.onMessageStart(delivered("bg-2"));
+	sender.onAgentEnd(false);
+	setIdle(true);
+	sender.onAgentSettled(false);
 
 	assert.deepEqual(sent, [
 		{ content: "Task bg-1 exited.", triggerTurn: true },
 		{ content: "Task bg-2 exited.", triggerTurn: true },
+		{ content: "Task bg-quiet exited.", triggerTurn: false },
 	]);
 });
 
-test("AbortDeferredSender defers waking messages after abort until agent_settled in order", () => {
-	const sent: Array<{ content: string; deliverAs?: "steer"; triggerTurn: boolean }> = [];
-	const sender = new AbortDeferredSender((message, options) => {
-		sent.push({ content: message.content, deliverAs: options.deliverAs, triggerTurn: options.triggerTurn });
-	});
-	sender.reset("s1");
-
+test("holds waking messages after an abort and sends them at agent_settled as one turn", () => {
+	const { sent, sender, setIdle } = setup();
+	setIdle(false);
 	const controller = new AbortController();
 	sender.onAgentStart(controller.signal);
 	controller.abort();
-
-	sender.send(makeMessage("bg-1"), { deliverAs: "steer", triggerTurn: true });
-	sender.send(makeMessage("bg-2"), { deliverAs: "steer", triggerTurn: true });
-	// Quiet reports (triggerTurn: false) still pass through immediately.
+	sender.send(makeMessage("bg-1"), WAKE);
+	sender.send(makeMessage("bg-2"), WAKE);
 	sender.send(makeMessage("bg-quiet"), { triggerTurn: false });
+	assert.deepEqual(sent, [{ content: "Task bg-quiet exited.", triggerTurn: false }]);
 
-	assert.deepEqual(sent, [{ content: "Task bg-quiet exited.", deliverAs: undefined, triggerTurn: false }]);
-
-	sender.onAgentSettled();
-	assert.deepEqual(sent, [
-		{ content: "Task bg-quiet exited.", deliverAs: undefined, triggerTurn: false },
-		{ content: "Task bg-1 exited.", deliverAs: "steer", triggerTurn: true },
-		{ content: "Task bg-2 exited.", deliverAs: "steer", triggerTurn: true },
+	sender.onAgentEnd(true);
+	setIdle(true);
+	sender.onAgentSettled(true);
+	// All but the last are appended without a turn; the last starts one run that sees both.
+	assert.deepEqual(sent.slice(1), [
+		{ content: "Task bg-1 exited.", triggerTurn: false },
+		{ content: "Task bg-2 exited.", triggerTurn: true },
 	]);
 
-	// After settlement, new waking messages send immediately again.
-	sender.send(makeMessage("bg-3"), { deliverAs: "steer", triggerTurn: true });
-	assert.equal(sent.length, 4);
-	assert.equal(sent[3]?.content, "Task bg-3 exited.");
+	sender.send(makeMessage("bg-3"), WAKE);
+	assert.deepEqual(sent.at(-1), { content: "Task bg-3 exited.", triggerTurn: true });
 });
 
-test("AbortDeferredSender catches aborted agent_end even without a signal and drops deferred messages on session reset", () => {
-	const sent: string[] = [];
-	const sender = new AbortDeferredSender((message) => {
-		sent.push(message.content);
-	});
-	sender.reset("s1");
-	sender.onAgentStart(undefined);
+test("resends a message steered before an abort when the abort cleared Pi's queue", () => {
+	const { sent, sender, setIdle } = setup({ abortClearsQueue: true });
+	setIdle(false);
+	const controller = new AbortController();
+	sender.onAgentStart(controller.signal);
+	sender.send(makeMessage("bg-1"), WAKE); // steered, then the TUI clears the queue on Esc
+	sender.send(makeMessage("bg-2"), WAKE); // steered and delivered before the abort
+	sender.onMessageStart(delivered("bg-2"));
+	controller.abort();
 	sender.onAgentEnd(true);
+	setIdle(true);
+	sender.onAgentSettled(true);
 
-	sender.send(makeMessage("bg-1"), { deliverAs: "steer", triggerTurn: true });
+	assert.deepEqual(sent, [
+		{ content: "Task bg-1 exited.", triggerTurn: true },
+		{ content: "Task bg-2 exited.", triggerTurn: true },
+		{ content: "Task bg-1 exited.", triggerTurn: true },
+	]);
+});
+
+test("does not resend when the abort leaves Pi's queue in place (RPC) or the run was not aborted", () => {
+	for (const [abortClearsQueue, aborted] of [
+		[false, true],
+		[true, false],
+	] as const) {
+		const { sent, sender, setIdle } = setup({ abortClearsQueue });
+		setIdle(false);
+		sender.onAgentStart(new AbortController().signal);
+		sender.send(makeMessage("bg-1"), WAKE);
+		sender.onAgentEnd(aborted);
+		setIdle(true);
+		sender.onAgentSettled(aborted);
+		assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
+	}
+});
+
+test("holds a message sent between runs and steers it into the next run", () => {
+	const { sent, sender, setIdle } = setup();
+	setIdle(false);
+	sender.onAgentStart(new AbortController().signal);
+	sender.onAgentEnd(false); // e.g. waiting to retry, or compacting before continuing
+	sender.send(makeMessage("bg-1"), WAKE);
 	assert.deepEqual(sent, []);
 
-	// Switching sessions or shutting down discards stale deferred messages.
-	sender.reset("s2");
-	sender.onAgentSettled();
+	sender.onAgentStart(new AbortController().signal);
+	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
+});
+
+test("a message held between runs goes out once at settlement after an abort Pi reports between runs", () => {
+	const { sent, sender, setIdle } = setup();
+	setIdle(false);
+	sender.onAgentStart(new AbortController().signal);
+	sender.onAgentEnd(false);
+	sender.send(makeMessage("bg-1"), WAKE);
+	// Esc during the retry wait: no run signal fires, but agent_settled reports aborted.
+	setIdle(true);
+	sender.onAgentSettled(true);
+	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
+});
+
+test("a message held while Pi is busy without a run is sent once Pi is idle", async () => {
+	const { sent, sender, setIdle } = setup();
+	setIdle(false); // a run starting (before_agent_start) or a manual compaction
+	sender.send(makeMessage("bg-1"), WAKE);
+	await new Promise((resolve) => setTimeout(resolve, 20));
 	assert.deepEqual(sent, []);
+	setIdle(true);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
+});
+
+test("a session reset drops held and tracked messages", () => {
+	const { sent, sender, setIdle } = setup();
+	setIdle(false);
+	const controller = new AbortController();
+	sender.onAgentStart(controller.signal);
+	sender.send(makeMessage("bg-1"), WAKE);
+	controller.abort();
+	sender.send(makeMessage("bg-2"), WAKE);
+	sender.reset("s2", { isIdle: () => true, abortClearsQueue: true });
+	sender.onAgentSettled(true);
+	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
 });

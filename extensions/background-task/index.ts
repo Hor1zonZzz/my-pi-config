@@ -638,6 +638,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("message_start", (event) => {
 		if (event.message.role === "user") pendingUserSteer = false;
+		sender.onMessageStart(event.message as { role?: unknown; customType?: unknown; content?: unknown });
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
@@ -652,15 +653,15 @@ export default function (pi: ExtensionAPI) {
 		sender.onAgentEnd(aborted);
 	});
 
-	pi.on("agent_settled", () => {
-		sender.onAgentSettled();
+	pi.on("agent_settled", (event) => {
+		sender.onAgentSettled(event.aborted);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		pendingUserSteer = false;
 		const agentDir = getAgentDir();
 		const sessionId = ctx.sessionManager.getSessionId();
-		sender.reset(sessionId);
+		sender.reset(sessionId, { isIdle: () => ctx.isIdle(), abortClearsQueue: ctx.mode === "tui" });
 		const dir = sessionScratchpad(agentDir, sessionId);
 		try {
 			await ensureScratchpad(dir);

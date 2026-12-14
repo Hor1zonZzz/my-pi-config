@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { openAdmission } from "./admission.ts";
 import { executeMemoryCommand, resolveMemoryPath } from "./tool.ts";
 
 async function root(t: test.TestContext): Promise<string> {
@@ -107,4 +108,73 @@ test("search command queries project sessionDir and rejects when sessionDir is a
 	assert.equal(found.wrote, false);
 	assert.match(found.text, /session abc/);
 	assert.match(found.text, /proxy 502 timeout/);
+});
+
+test("analyzer checks source IDs and claim identity, keeps priority facts and expires pending evidence", async (t) => {
+	const notes = await root(t);
+	const dir = join(notes, "..");
+	const day = 86_400_000;
+	const admission = await openAdmission(dir, ["a", "b"], 0);
+	const options = { mode: "analyze", admission } as const;
+	const create = { command: "create", path: "/memories/a.md", file_text: "first" } as const;
+	const experience = { ...create, basis: "experience", claim: "proxy-expired-route-retry" } as const;
+	assert.equal((await executeMemoryCommand(notes, create, options)).isError, true);
+	assert.equal((await executeMemoryCommand(notes, { ...experience, sources: ["a", "foreign"] }, options)).isError, true);
+	assert.equal((await executeMemoryCommand(notes, { ...experience, sources: ["a"] }, options)).wrote, false);
+	assert.equal((await executeMemoryCommand(notes, { ...experience, claim: "proxy-expired-route-abort", sources: ["b"] }, options)).wrote, false);
+	await admission.save();
+	const resumed = await openAdmission(dir, ["a"], 29 * day);
+	assert.ok(resumed.check({ ...experience, sources: ["a"] }, false).deferred);
+	await resumed.save();
+	const later = await openAdmission(dir, ["b"], 30 * day);
+	assert.ok(later.check({ ...experience, sources: ["b"] }, false).deferred);
+	for (const basis of ["preference", "decision", "correction", "risk"] as const) {
+		assert.equal((await executeMemoryCommand(notes, { ...create, basis, sources: ["a"] }, options)).wrote, true);
+	}
+	const edit = { ...experience, command: "str_replace", old_str: "first", new_str: "confirmed" } as const;
+	assert.equal((await executeMemoryCommand(notes, { ...edit, sources: ["a"] }, options)).wrote, false);
+	assert.equal((await executeMemoryCommand(notes, { ...edit, sources: ["a", "b"] }, options)).wrote, true);
+	assert.equal(await readFile(join(notes, "a.md"), "utf8"), "confirmed");
+});
+
+test("foreground deletion blocks both Dream roles, foreground recreation restores the path", async (t) => {
+	const notes = await root(t);
+	const main = { mode: "foreground" } as const;
+	const analyzer = { mode: "analyze", admission: await openAdmission(join(notes, ".."), ["a"], 0) } as const;
+	const organizer = { mode: "organize" } as const;
+	const create = { command: "create", path: "/memories/topic/note.md", file_text: "keep", intent: "edit" } as const;
+	const remove = { command: "delete", path: create.path } as const;
+	await executeMemoryCommand(notes, create, main);
+	assert.equal((await executeMemoryCommand(notes, remove, main)).wrote, true);
+	for (const options of [analyzer, organizer]) {
+		const blocked = await executeMemoryCommand(notes, { ...create, basis: "decision", sources: ["a"] }, options);
+		assert.match(blocked.text, /User-deleted/);
+		assert.equal(blocked.wrote, false);
+		const search = await executeMemoryCommand(notes, { command: "search", query: "x" }, { ...options, sessionDir: notes });
+		assert.equal(search.isError, true);
+	}
+	assert.equal((await executeMemoryCommand(notes, create, main)).wrote, true);
+	assert.equal((await executeMemoryCommand(notes, create, organizer)).wrote, true);
+	await executeMemoryCommand(notes, remove, organizer);
+	assert.equal((await executeMemoryCommand(notes, create, organizer)).wrote, true);
+	await executeMemoryCommand(notes, { ...remove, basis: "forget", sources: ["a"] }, analyzer);
+	assert.equal((await executeMemoryCommand(notes, create, organizer)).wrote, false);
+});
+
+test("organizer stops pure compression at tolerance or after two writes, while corrections still work", async (t) => {
+	const notes = await root(t);
+	const options = { mode: "organize", trims: new Map<string, number>() } as const;
+	const put = (size: number, intent: "trim" | "edit" = "trim") =>
+		executeMemoryCommand(notes, { command: "create", path: "/memories/topic.md", file_text: "a".repeat(size), intent }, options);
+	assert.equal((await put(3200, "edit")).wrote, true);
+	assert.equal((await put(3000)).wrote, true);
+	assert.equal((await put(2800)).wrote, true);
+	assert.equal((await put(2700)).wrote, false);
+	assert.equal((await readFile(join(notes, "topic.md"))).length, 2800);
+	options.trims.clear();
+	assert.match((await put(2651)).text, /OVER/);
+	assert.match((await put(2650)).text, /stop trimming/);
+	options.trims.clear();
+	assert.equal((await put(2599)).wrote, false);
+	assert.equal((await put(2610, "edit")).wrote, true);
 });

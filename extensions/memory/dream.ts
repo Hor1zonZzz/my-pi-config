@@ -17,6 +17,7 @@ import {
 	needsHygienePass,
 	type StalePathHint,
 } from "./audit.ts";
+import { type Admission, openAdmission } from "./admission.ts";
 import type { CallUsage } from "./call-log.ts";
 import { appendCall } from "./call-log.ts";
 import { appendLog, listNotes, rebuildIndex, snapshot, snapshotName } from "./store.ts";
@@ -79,6 +80,7 @@ export interface AgentTask {
 	workDir: string;
 	/** Analyze only: the copied raw session JSONL files (absolute paths) and their ids, oldest first. */
 	transcripts?: { path: string; session: string }[];
+	admission?: Admission;
 	/** Organize / repair: deterministic pre/post audit results. */
 	audit?: MemoryAudit;
 	/** Analyze only: canonical repo runbooks/skills index to prevent mirroring docs. */
@@ -234,6 +236,7 @@ export async function dream(input: DreamInput): Promise<DreamResult> {
 			}
 			if (signal.aborted) return { ...result, status: "aborted" };
 			const transcripts = files.map((file) => ({ path: file.path, session: file.session.id }));
+			const admission = await openAdmission(input.dir, transcripts.map((t) => t.session), now.getTime());
 			const docAudit = input.projectDir ? await auditNotes(input.notes, input.projectDir, { sinceMs: now.getTime() }) : undefined;
 			const started = Date.now();
 			const analysis = await safeRun(
@@ -242,6 +245,7 @@ export async function dream(input: DreamInput): Promise<DreamResult> {
 					role: "analyze",
 					workDir,
 					transcripts,
+					admission,
 					...(docAudit && docAudit.repoDocSkillIndex.length > 0 ? { repoDocSkillIndex: docAudit.repoDocSkillIndex } : {}),
 				},
 				signal,
@@ -254,6 +258,7 @@ export async function dream(input: DreamInput): Promise<DreamResult> {
 				await rebuildIndex(input.notes);
 				return { ...result, failedSessions: files.length, status: "error", reason: analysis.error ?? "analysis failed" };
 			}
+			await admission.save();
 		}
 
 		// Deterministic pre-organize audit + organize pass.
@@ -310,6 +315,7 @@ export async function dream(input: DreamInput): Promise<DreamResult> {
 				await rebuildIndex(input.notes);
 				postAudit = await auditNotes(input.notes, input.projectDir, { localOnly: true });
 			}
+			if (hasHardViolations(postAudit)) result.organizeFailed = true;
 			result.postAudit = postAudit;
 		}
 

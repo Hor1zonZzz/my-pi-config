@@ -52,7 +52,16 @@ export function createDreamAgents(options: DreamAgentOptions): DreamAgents {
 			const analyzer = task.role === "analyze";
 
 			const inline = (pi: ExtensionAPI) => {
-				pi.registerTool(createMemoryTool({ notes: () => notes, options: { overwrite: true, reportBudget: !analyzer } }));
+				pi.registerTool(createMemoryTool({
+					notes: () => notes,
+					options: {
+						mode: analyzer ? "analyze" : "organize",
+						admission: task.admission,
+						trims: analyzer ? undefined : new Map(),
+						overwrite: true,
+						reportBudget: !analyzer,
+					},
+				}));
 				pi.on("tool_call", (event) => {
 					if (!PATH_TOOLS.has(event.toolName)) return undefined;
 					// Agents naturally reuse the memory tool's /memories paths with read/grep; map them to the notes directory.

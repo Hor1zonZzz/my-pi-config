@@ -303,3 +303,46 @@ test("post-organize hard gate triggers at most one targeted organize-repair pass
 	assert.deepEqual(seen.map((t) => t.role), ["organize", "organize-repair"]);
 	assert.equal(result.postAudit?.oversizedNotes.length, 0);
 });
+
+test("experience waits outside the index for independent evidence, then promotes across dreams", async (t) => {
+	const s = await setup(t);
+	const candidate = join(s.dir, "candidates.json");
+	const proposal = {
+		command: "create", basis: "experience", claim: "proxy-expired-route-retry", path: "/memories/proxy.md",
+		file_text: "---\nname: proxy\ndescription: Proxy retry\ntype: project\n---\nRetry an expired route.",
+	} as const;
+	const run = async (id: string, since: number, expectedWrite: boolean, fail = false) => {
+		const result = await dream(input(s, agents(s.notes, async (task) => {
+			const response = await executeMemoryCommand(s.notes, { ...proposal, sources: [id, id] }, {
+				mode: "analyze", admission: task.admission,
+			});
+			assert.equal(response.wrote, expectedWrite);
+			if (!expectedWrite) assert.match(response.text, /Deferred/);
+			return { ok: !fail };
+		}), since));
+		assert.equal(result.status, fail ? "error" : "done", result.reason);
+	};
+	await s.addSession("first", 10, "one observation");
+	await run("first", 0, false, true);
+	await assert.rejects(readFile(candidate), { code: "ENOENT" });
+	await run("first", 0, false);
+	const saved = await readFile(candidate, "utf8");
+	assert.doesNotMatch(saved, /proxy|expired|retry/i);
+	assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ["expires", "fingerprint", "session"]);
+	assert.equal(await readFile(join(s.notes, "MEMORY.md"), "utf8"), "(no notes yet)\n");
+	await s.addSession("first", 20, "resumed");
+	await run("first", at(10), false);
+	assert.equal(await readFile(candidate, "utf8"), saved);
+	await s.addSession("second", 30, "independent confirmation");
+	await run("second", at(20), true);
+	assert.equal((await listNotes(s.notes)).length, 1);
+	await assert.rejects(readFile(candidate), { code: "ENOENT" });
+});
+
+test("unresolved hard violations mark organization failed after one repair", async (t) => {
+	const s = await setup(t);
+	await writeNote(s.notes, "over.md", { name: "over", type: "project", description: "oversized" }, "a".repeat(3000));
+	const result = await dream({ ...input(s, agents(s.notes, async () => {})), mode: "organize-only" });
+	assert.equal(result.repairTriggered, true);
+	assert.equal(result.organizeFailed, true);
+});

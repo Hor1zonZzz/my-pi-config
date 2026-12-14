@@ -232,7 +232,8 @@ export async function rebuildIndex(notes: string): Promise<string> {
 
 /** Keeps the injected index within 200 lines and 25 KB, like Claude Code's auto memory. */
 export function indexForPrompt(index: string): string {
-	const lines = index.split("\n");
+	// Drop the redundant Markdown label only in the frozen prompt, keeping full paths and descriptions.
+	const lines = index.replace(/^- \[[^\]\n]*\]\(([^\n]+?\.md)\) — /gm, "- $1 — ").split("\n");
 	let out = lines.slice(0, INDEX_MAX_LINES).join("\n");
 	let truncated = lines.length > INDEX_MAX_LINES + 1;
 	while (Buffer.byteLength(out) > INDEX_MAX_BYTES) {

@@ -93,7 +93,8 @@ test("the injected index stops at 200 lines", () => {
 	const out = indexForPrompt(index);
 	assert.equal(out.split("\n").length, 201);
 	assert.match(out, /index truncated/);
-	assert.equal(indexForPrompt("- [a](a.md) — x\n"), "- [a](a.md) — x");
+	assert.equal(indexForPrompt("- [a](a.md) — x\n"), "- a.md — x");
+	assert.equal(indexForPrompt("- [a](topic/a.md) — keep [link](doc.md)\n"), "- topic/a.md — keep [link](doc.md)");
 });
 
 test("snapshots keep only the newest copies", async (t) => {

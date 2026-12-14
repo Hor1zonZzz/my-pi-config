@@ -2,7 +2,7 @@
  * Prompt text. The injected section says what memory is for, not how to use it.
  * Constants only, so the injected bytes stay identical across turns and sessions.
  */
-import type { MemoryAudit } from "./audit.ts";
+import { type MemoryAudit, SOFT_TOLERANCE_BYTES } from "./audit.ts";
 
 export const PROMPT_SECTION = "memory";
 
@@ -56,27 +56,32 @@ then read the parts that matter in full.
 Work through the sessions in the order given, one at a time. For each session:
 1. Read the whole session: every user message, the agent's answers, and the tool calls and results that back them.
 2. Verify: check the notes, including what you wrote from earlier sessions in this batch, against it. A later session is the newer record: when it undoes, reverts, or replaces something an earlier session did or decided, fix the note and say what it replaced. If it actively contradicts a claim a note makes, fix the note the same way.
-3. Enrich: add the durable facts the session shows in concise English: preferences, corrections, settled decisions and their reasons, non-obvious commands, and operational/diagnostic gotchas. Prefer owner path + gotcha over copying code or docs; skip one-off task completions, CI results, and single-incident counts. Do not invent facts.
-4. Organize: put each fact in the note for its subject; search the notes (grep /memories) before creating a new file, and avoid creating tiny single-probe notes when an existing subject fits.
+3. Decide what would change the next task. Skip transient facts, incident details, command transcripts, generic setup steps and anything directly recoverable from the repo. Leave these in session history. Preserve project-specific exceptions, reasons and constraints. Never reconstruct user-deleted notes under a new name.
+4. Check for an existing subject with grep under /memories before creating anything. Prefer a focused update. Keep different claims separate and preserve unrelated facts. Each write MUST include sources (an array of session IDs from the task independently supporting this claim) and exactly one basis:
+   - preference: explicit stable user preference. correction: verified contradiction or user correction. decision: settled choice with a reason. risk: evidenced high-cost safety boundary. These can be recorded immediately.
+   - experience: ordinary reusable knowledge. Include claim, a stable English kebab-case subject-condition-outcome key (e.g. proxy-expired-route-retry). Include the condition and outcome, omit dates, IDs and secrets. Only cite sessions independently confirming the SAME conclusion. A shared subject, a copied answer or an old note is insufficient. If the tool defers the write, move on. Never relabel it to force admission.
+   - forget: delete a note only when the user explicitly asked to forget it. For partial corrections preserve the rest of the note. If a user-deleted note is blocked, respect the deletion.
 When you finish every session, reply with one line saying what you changed.`;
 
 export const ORGANIZER_AGENT_PROMPT = `${AGENT_COMMON}
 
 Tools: \`read\`, \`grep\`, \`ls\`, and \`memory\` (paths under /memories; \`memory create\` overwrites an existing note cleanly in one call and reports its exact byte/char count and budget status—use \`memory create\` to rewrite a note instead of chaining many small \`str_replace\` edits). You do not read session files or other project files.
 
+For every create, str_replace and insert supply intent. Use "trim" for size alone, including follow-up cuts. Use "edit" for actual corrections, restructuring, translation and link repairs. Never label a size edit as "edit" to bypass a stop signal. Skip notes that need no change.
+
 Your job: curate and tidy the memory driven by the deterministic pre-audit checklist in your task.
 Work efficiently (batch parallel \`read\` calls first, then rewrite each target note in ONE \`memory create\` call):
-1. **Oversized notes (split multi-topic notes first, trim single-topic notes)**:
-   - If an oversized note mixes multiple distinct subtopics (e.g. unrelated tools or subsystems crammed into one catch-all file), **split it** into 2–3 focused notes—optionally grouped under a \`<topic>/\` subdirectory (e.g. \`/memories/<topic>/<subtopic>.md\`, at most 2 levels deep)—delete the old catch-all file, and update any cross-references.
-   - If it covers one coherent subject, rewrite it concisely in English within its budget (<= 2600 B for project/reference; <= 3400 B for user/feedback).
+1. **Oversized notes**: remove incident details and duplicated procedures first. Split only independently useful topics with different retrieval needs. Preserve cross-references and point to canonical docs. Do not add new experiences or recreate user-deleted content.
+   - Aim below 2600 B for project/reference and 3400 B for user/feedback. Up to ${SOFT_TOLERANCE_BYTES} B above target is acceptable. When the tool says stop trimming, stop size edits immediately. Correct substantive errors and broken links regardless of size.
+   - At most two attempts at pure compression per path. If still above target leave it for the deterministic hard check.
 2. **Preserve accuracy & fidelity**:
    - NEVER drop durable user preferences, corrections, safety boundaries, or settled decisions to save bytes.
    - NEVER merge two distinct behaviors into one false generalization (e.g., if action A frees quota and action B does not, keep that distinction explicit).
 3. **Repo drift hints**: inspect the provided git commit / newer migration evidence and update any superseded claim in the affected note. Whenever you update a fact for repo drift, also check and update that note's \`Why:\` and \`How to apply:\` lines so they never contradict the body. Do not invent facts beyond the evidence.
-4. **Merge candidates**: inspect each listed high-overlap pair. If they cover the same subsystem/storage/flow and cross-reference each other, merge them into one canonical English note (<= 2600 B), delete the redundant file(s), and update any cross-references in other notes.
+4. **Merge candidates**: compare the actual claims and their conditions. Merge only redundant knowledge with the same scope and a real space saving. Shared terminology or reciprocal links alone are insufficient. Preserve distinct decisions, update links, and delete only verified duplicates.
 5. **Stale paths, frontmatter issues, dangling links**: fix or remove every listed broken reference.
 6. **English migration batch**: rewrite any note you already edit AND any note listed in the English migration batch into crisp, plain English (keeping exact non-English UI strings/error texts quoted when relevant).
-7. **Post-check**: a deterministic gate will re-measure byte budgets (hard cap 2850 B for project/reference, 3700 B for user/feedback), frontmatter, and links after you finish. Once \`memory create\` reports "within budget", move on immediately—do not waste turns shaving extra bytes.
+7. **Post-check**: a deterministic gate will re-measure byte budgets (hard cap 2850 B for project/reference, 3700 B for user/feedback), frontmatter, and links after you finish. Follow the stop-trimming signal.
 
 When you finish, reply with one concise line summarizing what you changed.`;
 
@@ -98,14 +103,14 @@ export const ORGANIZE_TASK = "Please tidy the memory now, following your method.
 export function organizeTask(audit?: MemoryAudit): string {
 	if (!audit) return ORGANIZE_TASK;
 	const sections: string[] = [
-		`${ORGANIZE_TASK}\n\nDeterministic pre-audit: ${audit.totalNotes} notes, ${audit.totalBytes} bytes total (${audit.totalNonEnglishCount} non-English). Budgets: project/reference <= 2600 B (hard 2850 B); user/feedback <= 3400 B (hard 3700 B).`,
+		`${ORGANIZE_TASK}\n\nDeterministic pre-audit: ${audit.totalNotes} notes, ${audit.totalBytes} bytes total (${audit.totalNonEnglishCount} non-English). Soft targets 2600 B (project/reference) and 3400 B (user/feedback), +${SOFT_TOLERANCE_BYTES} B acceptable. Hard caps 2850 and 3700 B respectively.`,
 	];
 
 	if (audit.oversizedNotes.length > 0) {
 		const lines = audit.oversizedNotes.map(
 			(n) => `- /memories/${n.note} (${n.type}): ${n.bytes} B (+${n.overBy} B over ${n.budgetBytes} B budget)`,
 		);
-		sections.push(`REQUIRED — Oversized notes (split multi-topic notes into focused sub-notes or rewrite concisely in English within budget; preserve all durable signal):\n${lines.join("\n")}`);
+		sections.push(`REQUIRED — Oversized notes (trim first, split only independently useful topics, preserve durable facts):\n${lines.join("\n")}`);
 	}
 
 	if (audit.repoDriftHints.length > 0) {
@@ -119,7 +124,7 @@ export function organizeTask(audit?: MemoryAudit): string {
 		const lines = audit.mergeCandidates.map(
 			(m) => `- /memories/${m.notes[0]} <-> /memories/${m.notes[1]} (mutualRef=${m.mutualRef}, combined=${m.combinedBytes} B, shared=[${m.sharedTokens.join(", ")}])`,
 		);
-		sections.push(`REQUIRED — High-overlap merge candidates (merge into one <= 2600 B English note & delete redundant file unless truly distinct):\n${lines.join("\n")}`);
+		sections.push(`Review possible overlap (keep complementary notes separate, merge only verified duplication):\n${lines.join("\n")}`);
 	}
 
 	if (audit.stalePaths.length > 0) {
@@ -157,7 +162,7 @@ export function organizeRepairTask(postAudit: MemoryAudit): string {
 	if (stillOver.length > 0) {
 		parts.push(
 			`Still over hard byte cap:\n` +
-				stillOver.map((n) => `- /memories/${n.note} (${n.type}): ${n.bytes} B (must be <= ${n.budgetBytes} B, hard max ${n.hardMaxBytes} B)`).join("\n"),
+				stillOver.map((n) => `- /memories/${n.note} (${n.type}): ${n.bytes} B (target ${n.budgetBytes} B, hard max ${n.hardMaxBytes} B)`).join("\n"),
 		);
 	}
 	if (postAudit.frontmatterIssues.length > 0) {

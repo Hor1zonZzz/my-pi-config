@@ -5,8 +5,9 @@
  */
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { noteBudgets } from "./audit.ts";
-import { INDEX_FILE, parseNote, rebuildIndex } from "./store.ts";
+import { type Admission, allowRestore, type Evidence, isForgotten, markForgotten } from "./admission.ts";
+import { noteBudgets, SOFT_TOLERANCE_BYTES } from "./audit.ts";
+import { INDEX_FILE, listNotes, parseNote, rebuildIndex } from "./store.ts";
 import { formatSearchResult, searchSessions } from "./transcript.ts";
 
 function sizeReport(text: string, reportBudget = true): string {
@@ -14,7 +15,9 @@ function sizeReport(text: string, reportBudget = true): string {
 	const bytes = Buffer.byteLength(text);
 	const { meta } = parseNote(text);
 	const { soft } = noteBudgets(meta.type);
-	const status = bytes <= soft ? `within ${soft} B budget` : `OVER ${soft} B budget by +${bytes - soft} B`;
+	const status = bytes <= soft + SOFT_TOLERANCE_BYTES
+		? `within ${soft} B budget (+${SOFT_TOLERANCE_BYTES} B tolerance), stop trimming`
+		: `OVER ${soft} B budget by +${bytes - soft} B`;
 	return ` (${bytes} bytes, ${text.length} chars — ${status})`;
 }
 
@@ -24,8 +27,9 @@ export type MemoryCommand = (typeof MEMORY_COMMANDS)[number];
 const VIEW_MAX_CHARS = 16_000;
 const FILE_MAX_BYTES = 100_000;
 
-export interface MemoryParams {
+export interface MemoryParams extends Evidence {
 	command: MemoryCommand;
+	intent?: "trim" | "edit";
 	path?: string;
 	view_range?: number[];
 	file_text?: string;
@@ -104,6 +108,10 @@ const ok = (text: string, wrote = false): MemoryResult => ({ text, isError: fals
 const fail = (text: string): MemoryResult => ({ text, isError: true, wrote: false });
 
 export interface MemoryOptions {
+	mode?: "foreground" | "analyze" | "organize";
+	admission?: Admission;
+	/** Per-organizer-run counters, separate for the repair pass. */
+	trims?: Map<string, number>;
 	/** `create` on an existing file overwrites it (default) or fails, as in Anthropic's reference handler. */
 	overwrite?: boolean;
 	/** Append byte/budget status to write responses (default true; disabled for dream analyzer to prevent byte-golfing). */
@@ -134,7 +142,7 @@ function serialized<T>(root: string, task: () => Promise<T>): Promise<T> {
 export async function executeMemoryCommand(root: string, params: MemoryParams, options: MemoryOptions = {}): Promise<MemoryResult> {
 	if (params.command === "search") {
 		try {
-			if (!options.sessionDir) return fail("Error: Session search is unavailable in this context.");
+			if (!options.sessionDir || (options.mode && options.mode !== "foreground")) return fail("Error: Session search is unavailable in this context.");
 			const query = params.query ?? "";
 			const res = await searchSessions(options.sessionDir, {
 				query,
@@ -152,7 +160,8 @@ export async function executeMemoryCommand(root: string, params: MemoryParams, o
 	return serialized(root, async () => {
 		await mkdir(root, { recursive: true });
 		try {
-			const result = await run(root, params, options);
+			if (params.command === "view") return await view(root, params);
+			const result = await writeWithPolicy(root, params, options);
 			if (result.wrote) await rebuildIndex(root);
 			return result;
 		} catch (error) {
@@ -162,14 +171,69 @@ export async function executeMemoryCommand(root: string, params: MemoryParams, o
 	});
 }
 
-async function run(root: string, params: MemoryParams, options: MemoryOptions): Promise<MemoryResult> {
+/** Runs inside the notes queue so checks and successful-write counters see the same version. */
+async function writeWithPolicy(root: string, params: MemoryParams, options: MemoryOptions): Promise<MemoryResult> {
+	const { mode, admission, trims } = options;
+	const deleting = params.command === "delete";
+	const renaming = params.command === "rename";
+	const real = resolveMemoryPath(root, renaming ? params.new_path : params.path);
+	const path = relative(root, real);
+	const dir = dirname(resolve(root));
+	if (!path || isIndex(root, real)) return fail("Cannot change the memory root or generated MEMORY.md.");
+
+	if (mode === "analyze" || mode === "organize") {
+		if (!deleting && await isForgotten(dir, path)) {
+			return fail("User-deleted note. Do not recreate its contents under any path.");
+		}
+		const source = renaming ? resolveMemoryPath(root, params.old_path) : real;
+		if (await kind(source) === "dir") return fail("Dreams may only change individual files.");
+	}
+
+	let accepted: (() => void) | undefined;
+	if (mode === "analyze") {
+		if (renaming) return fail("Leave renaming to the organizer.");
+		if (!admission) return fail("Missing analyzer evidence context.");
+		const decision = admission.check(params, deleting);
+		if (decision.error) return fail(decision.error);
+		if (decision.deferred) return ok("Deferred. No note written. Wait for independent evidence from another session.");
+		accepted = decision.accepted;
+	}
+	if (mode === "organize" && !deleting && !renaming) {
+		if (params.intent !== "trim" && params.intent !== "edit") return fail("Supply intent: trim for size only, edit for substantive changes.");
+		if (params.intent === "trim") {
+			if (!trims || await kind(real) !== "file") return fail("Only trim existing notes in an organizer pass.");
+			const current = await readFile(real, "utf8");
+			const { soft } = noteBudgets(parseNote(current).meta.type);
+			const attempts = trims.get(real) ?? 0;
+			if (Buffer.byteLength(current) <= soft + SOFT_TOLERANCE_BYTES || attempts >= 2) {
+				return ok("Skipped. Stop trimming this note and move on to the next task.");
+			}
+			accepted = () => trims.set(real, attempts + 1);
+		}
+	}
+	if (deleting && (mode === "foreground" || (mode === "analyze" && params.basis === "forget"))) {
+		const entry = await kind(real);
+		if (entry === "dir") {
+			for (const note of await listNotes(root)) {
+				if (note.path.startsWith(path + "/")) await markForgotten(dir, note.path);
+			}
+		} else if (entry || mode === "analyze") {
+			await markForgotten(dir, path);
+			if (!entry) return ok("Already absent. Future Dream writes to this path are blocked.");
+		}
+	}
+
+	const result = await applyWrite(root, real, params, options);
+	if (result.wrote) {
+		accepted?.();
+		if (mode === "foreground" && !deleting) await allowRestore(dir, path);
+	}
+	return result;
+}
+
+async function applyWrite(root: string, real: string, params: MemoryParams, options: MemoryOptions): Promise<MemoryResult> {
 	switch (params.command) {
-		case "view":
-			return view(root, params);
 		case "create": {
-			const real = resolveMemoryPath(root, params.path);
-			if (real === resolve(root)) return fail("Error: Cannot create the /memories directory itself");
-			if (isIndex(root, real)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes; edit the notes instead`);
 			const text = params.file_text ?? "";
 			if (Buffer.byteLength(text) > FILE_MAX_BYTES) return fail(`Error: A memory file is limited to ${FILE_MAX_BYTES} bytes`);
 			const existing = await kind(real);
@@ -182,8 +246,6 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			return ok(`File created successfully at: ${params.path}${sizeReport(text, options.reportBudget)}`, true);
 		}
 		case "str_replace": {
-			const real = resolveMemoryPath(root, params.path);
-			if (isIndex(root, real)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes; edit the notes instead`);
 			if ((await kind(real)) !== "file") return fail(`Error: The path ${params.path} does not exist. Please provide a valid path.`);
 			const oldStr = params.old_str ?? "";
 			if (!oldStr) return fail("Error: old_str is required");
@@ -207,8 +269,6 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			return ok(`The memory file has been edited.${sizeReport(updated, options.reportBudget)}\n${numbered(snippet, from)}`, true);
 		}
 		case "insert": {
-			const real = resolveMemoryPath(root, params.path);
-			if (isIndex(root, real)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes; edit the notes instead`);
 			if ((await kind(real)) !== "file") return fail(`Error: The path ${params.path} does not exist`);
 			const lines = (await readFile(real, "utf8")).split("\n");
 			const lineNo = params.insert_line ?? -1;
@@ -221,9 +281,6 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 			return ok(`The file ${params.path} has been edited.${sizeReport(updated, options.reportBudget)}`, true);
 		}
 		case "delete": {
-			const real = resolveMemoryPath(root, params.path);
-			if (real === resolve(root)) return fail("Error: Cannot delete the /memories directory itself");
-			if (isIndex(root, real)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes; delete notes instead`);
 			if (!(await kind(real))) return fail(`Error: The path ${params.path} does not exist`);
 			await rm(real, { recursive: true, force: true });
 			await pruneEmptyParent(root, real);
@@ -231,9 +288,9 @@ async function run(root: string, params: MemoryParams, options: MemoryOptions): 
 		}
 		case "rename": {
 			const from = resolveMemoryPath(root, params.old_path);
-			const to = resolveMemoryPath(root, params.new_path);
+			const to = real;
 			if (from === resolve(root)) return fail("Error: Cannot rename the /memories directory itself");
-			if (isIndex(root, from) || isIndex(root, to)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes`);
+			if (isIndex(root, from)) return fail(`Error: ${MEMORY_ROOT}/${INDEX_FILE} is generated from the notes`);
 			if (!(await kind(from))) return fail(`Error: The path ${params.old_path} does not exist`);
 			if (await kind(to)) return fail(`Error: The destination ${params.new_path} already exists`);
 			await mkdir(dirname(to), { recursive: true });

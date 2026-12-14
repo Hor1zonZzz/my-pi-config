@@ -14,6 +14,7 @@ import { closeSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
+import { markForgotten } from "./admission.ts";
 import { pruneCalls, pruneDreamSessions, readCalls } from "./call-log.ts";
 import {
 	auditNotes,
@@ -96,6 +97,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 	pi.registerTool(
 		createMemoryTool({
 			notes: () => (config?.enabled ? notes : undefined),
+			options: { mode: "foreground" },
 			sessionDir: () => sessionDir || undefined,
 			currentSession: () => sessionId || undefined,
 			offMessage: "Memory is off for this project. The user can turn it on with /memory.",
@@ -215,6 +217,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 						},
 						setDreamAuto: async (value) => updateConfig({ dreamAuto: value }),
 						deleteNote: async (note) => {
+							await markForgotten(memDir, note.path);
 							await deleteNote(memNotes, note.path);
 							await rebuildIndex(memNotes);
 							await appendLog(memDir, `user deleted ${note.name}`);

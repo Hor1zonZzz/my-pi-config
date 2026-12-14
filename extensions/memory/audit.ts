@@ -12,6 +12,7 @@ import { isValidNoteName, listNotes, NOTE_TYPES, type NoteInfo, parseNote } from
 const execFileAsync = promisify(execFile);
 
 /** Generous English-native budgets (~2600 B ≈ 400 words); user/feedback protected with higher caps. */
+export const SOFT_TOLERANCE_BYTES = 50;
 export const NOTE_BUDGET_BYTES = 2600;
 export const NOTE_HARD_MAX_BYTES = 2850;
 export const PROTECTED_BUDGET_BYTES = 3400;
@@ -238,7 +239,8 @@ function findMergeCandidates(noteList: NoteInfo[]): MergeCandidate[] {
 			}
 			sharedRare.sort();
 
-			if (mutualRef || (oneWayRef && sharedRare.length >= 3) || sharedRare.length >= 5) {
+			// Cross-links alone are navigation, especially after a split. Require independent overlap.
+			if ((oneWayRef && sharedRare.length >= 3) || sharedRare.length >= 5) {
 				candidates.push({
 					notes: [a.path, b.path],
 					mutualRef,
@@ -452,7 +454,7 @@ export async function auditNotes(notes: string, projectDir?: string, options: Au
 	for (const n of noteList) {
 		const type = typeof n.meta.type === "string" ? n.meta.type : "project";
 		const { soft, hard } = noteBudgets(type);
-		if (n.size > soft) {
+		if (n.size > soft + SOFT_TOLERANCE_BYTES) {
 			oversizedNotes.push({ note: n.path, type, bytes: n.size, budgetBytes: soft, hardMaxBytes: hard, overBy: n.size - soft });
 		}
 		try {

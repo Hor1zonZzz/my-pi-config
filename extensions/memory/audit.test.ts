@@ -72,19 +72,19 @@ test("frontmatter issues, dangling links, and stale file/glob paths are detected
 	assert.match(formatHealthSummary(audit), /失效路径/);
 });
 
-test("mergeCandidates flags same-type mutual cross-refs without cross-type false positives", async (t) => {
+test("merge candidates need independent overlap beyond mutual links", async (t) => {
 	const { notes } = await setup(t);
 	await writeNote(
 		notes,
 		"files-a.md",
 		{ name: "files-a", description: "Files part A", type: "project" },
-		"Uses bucket `arex-user-storage-1456860865` and `quota_audit`. See `files-b`.",
+		"Uses bucket `arex-user-storage-1456860865` and `quota_audit` with `quota_bucket`. See `files-b`.",
 	);
 	await writeNote(
 		notes,
 		"files-b.md",
 		{ name: "files-b", description: "Files part B", type: "project" },
-		"Also writes `arex-user-storage-1456860865` and skips `quota_audit`. See `files-a`.",
+		"Also writes `arex-user-storage-1456860865` and skips `quota_audit` with `quota_bucket`. See `files-a`.",
 	);
 	await writeNote(
 		notes,
@@ -93,6 +93,8 @@ test("mergeCandidates flags same-type mutual cross-refs without cross-type false
 		"Mentions `files-a` and `files-b`.",
 	);
 
+	await writeNote(notes, "credits.md", { name: "credits", description: "Credits", type: "project" }, "See `plans`. Zone `Asia/Shanghai`.");
+	await writeNote(notes, "plans.md", { name: "plans", description: "Stats", type: "project" }, "See `credits`. Zone `Asia/Shanghai`.");
 	const audit = await auditNotes(notes);
 	assert.equal(audit.mergeCandidates.length, 1);
 	assert.deepEqual(audit.mergeCandidates[0].notes, ["files-a.md", "files-b.md"]);
@@ -178,4 +180,20 @@ test("2-level subdirectory notes pass frontmatter and link checks while catching
 		[{ note: "tooling/bad-stem.md", issue: "name 'something-else' != 'tooling/bad-stem'" }],
 	);
 	assert.deepEqual(audit.danglingLinks, [{ note: "tooling/browser-cua.md", targets: ["tooling/gone.md"] }]);
+});
+
+test("50-byte tolerance applies to both tiers, including automatic hygiene, without moving hard caps", async (t) => {
+	const { notes } = await setup(t);
+	for (const [type, soft, hard] of [["project", 2600, 2850], ["feedback", 3400, 3700]] as const) {
+		for (const size of [soft, soft + 50, soft + 51, hard, hard + 1]) {
+			for (const name of ["one", "two", "three"]) {
+				const head = `---\nname: ${name}\ntype: ${type}\ndescription: test\n---\n中`;
+				await writeFile(join(notes, name + ".md"), head + "x".repeat(size - Buffer.byteLength(head)));
+			}
+			const audit = await auditNotes(notes, undefined, { localOnly: true });
+			assert.equal(audit.oversizedNotes.length, size > soft + 50 ? 3 : 0);
+			assert.equal(needsHygienePass(audit), size > soft + 50);
+			assert.equal(hasHardViolations(audit), size > hard);
+		}
+	}
 });

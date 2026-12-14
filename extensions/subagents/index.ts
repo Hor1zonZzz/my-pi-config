@@ -8,30 +8,37 @@ import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
 import { matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentDefinition, loadAgents, THINKING_LEVELS, type ThinkingLevel } from "./agents.ts";
-import { BOARD_ENV, type BoardRecord, markEnded, writeRecord } from "./board.ts";
+import { type BoardRecord, markEnded, readUsage, type UsageSnapshot, writeRecord } from "./board.ts";
 import { applyOverride, readOverrides, setOverride, writeOverrides } from "./config.ts";
-import { type ChildProgress, type ChildResult, runChild } from "./runner.ts";
+import { finishRun, readBoardTag, readRun, type RunsConfig, startRun, steerRun, type WaitResult, waitRun } from "./runs.ts";
 
 const AGENTS = loadAgents(join(dirname(fileURLToPath(import.meta.url)), "agents"));
-/** Set on every child so it can neither register the tool nor dispatch further subagents. */
-const CHILD_ENV = "PI_SUBAGENT_CHILD";
 const MESSAGE_TYPE = "subagent";
 const RESULT_LIMIT = 40_000;
+const WAIT_TIMEOUT_SEC = 2 * 3600;
+const PROGRESS_MS = 1000;
 const BOARD_WRITE_DELAY_MS = 150;
 const BOARD_BIN = join(homedir(), ".local", "bin", "pi-board");
 
-type JobStatus = "running" | "done" | "failed" | "aborted" | "cancelled";
+type JobStatus = "running" | "done" | "failed" | "aborted" | "timed out" | "cancelled";
+
+interface Outcome extends WaitResult {
+	transcript?: string;
+	sessionId?: string;
+	usage?: UsageSnapshot;
+}
+
 
 interface Job {
 	id: string;
 	agent: string;
 	task: string;
+	handle: string;
 	status: JobStatus;
 	startedAt: number;
 	endedAt?: number;
-	progress?: ChildProgress;
-	result?: ChildResult;
-	/** Set once the result reached the model through subagent_job, so it is not delivered again. */
+	outcome?: Outcome;
+	/** Set once the answer reached the model through subagent_job, so it is not delivered again. */
 	collected: boolean;
 	controller: AbortController;
 	done: Promise<void>;
@@ -41,53 +48,46 @@ function tok(n: number): string {
 	return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`;
 }
 
-function usageLine(p: ChildProgress | undefined): string {
-	if (!p) return "starting";
-	const input = p.usage.input + p.usage.cacheRead + p.usage.cacheWrite;
-	return `↑${tok(input)} ↓${tok(p.usage.output)} $${p.usage.cost.total.toFixed(3)}`;
+function usageLine(u: UsageSnapshot | undefined): string {
+	if (!u) return "starting";
+	return `↑${tok(u.tokens.input + u.tokens.cacheRead + u.tokens.cacheWrite)} ↓${tok(u.tokens.output)} $${u.cost.toFixed(3)}`;
 }
 
 function cut(text: string): string {
 	return text.length <= RESULT_LIMIT ? text : `${text.slice(0, RESULT_LIMIT)}\n… [${text.length - RESULT_LIMIT} more characters cut]`;
 }
 
-function footer(agent: string, r: ChildResult): string {
-	const session = r.sessionId ? `; pass sessionId="${r.sessionId}" with agent "${agent}" to follow up` : "";
-	return `[subagent ${agent} ${r.status} · ${usageLine(r)}${session}]`;
-}
-
-function resultText(agent: string, r: ChildResult): string {
-	const body = r.status === "done" ? r.text || "(no text)" : `${r.error ?? r.status}${r.text ? `\n\n${r.text}` : ""}`;
-	return `${cut(body)}\n\n${footer(agent, r)}`;
-}
-
-/** How to start Pi again: the same runtime and entry script as this process. */
-function piInvocation(args: string[]): { command: string; args: string[] } {
-	const script = process.argv[1];
-	if (script && !script.startsWith("/$bunfs/") && existsSync(script)) return { command: process.execPath, args: [script, ...args] };
-	return { command: "pi", args };
+function resultText(agent: string, o: Outcome): string {
+	const body = o.status === "done" ? o.text || "(no text)" : `${o.error ?? o.status}${o.text ? `\n\n${o.text}` : ""}`;
+	const transcript = o.transcript ? ` · transcript ${o.transcript}` : "";
+	return `${cut(body)}\n\n[subagent ${agent} ${o.status} · ${usageLine(o.usage)}${transcript}]`;
 }
 
 function agentOf(name: string): AgentDefinition | undefined {
 	return AGENTS.find((a) => a.name === name);
 }
 
+
 export default function subagents(pi: ExtensionAPI) {
 	const agentDir = getAgentDir();
-	/** The user's model and thinking choices per agent, set with /subagents; applies to every session. */
-	const overridesPath = join(agentDir, "subagents.json");
-	const effective = (agent: AgentDefinition) => applyOverride(agent, readOverrides(overridesPath)[agent.name]);
-	const isChild = process.env[CHILD_ENV] === "1";
-	const boardOwner = process.env[BOARD_ENV.owner];
+	/** Set by pi-subagent in every run it starts; such a Pi cannot dispatch further subagents. */
+	const runDir = process.env.PI_SUBAGENT_RUN_DIR || undefined;
+	const runs: RunsConfig = { agentDir };
 
-	// ---- Board reporting: a Pi started for a board writes its own live record. ----
-	if (boardOwner) {
+	// ---- Board reporting: a run started through this layer writes its own live record. ----
+	if (runDir) {
 		let record: BoardRecord | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const flush = () => {
 			if (timer) clearTimeout(timer);
 			timer = undefined;
 			if (!record) return;
+			// The tag is written right after spawn, so the first events may come before it.
+			if (!record.owner) {
+				const tag = readBoardTag(runDir);
+				if (!tag) return;
+				Object.assign(record, { owner: tag.owner, parent: tag.parent, name: tag.name, task: tag.task });
+			}
 			record.updatedAt = Date.now();
 			writeRecord(agentDir, record);
 		};
@@ -100,10 +100,9 @@ export default function subagents(pi: ExtensionAPI) {
 			record = {
 				v: 2,
 				id,
-				owner: boardOwner,
-				parent: process.env[BOARD_ENV.parent] || undefined,
-				name: process.env[BOARD_ENV.name] || "pi",
-				task: process.env[BOARD_ENV.task] || "",
+				owner: "",
+				name: "pi",
+				task: "",
 				cwd: ctx.cwd,
 				pid: process.pid,
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "",
@@ -160,11 +159,13 @@ export default function subagents(pi: ExtensionAPI) {
 			record.endedAt = Date.now();
 			flush();
 		});
+		return;
 	}
 
-	if (isChild) return;
-
-	// ---- The subagent tool. ----
+	// ---- The parent side: the subagent tool over pi-subagent. ----
+	/** The user's model and thinking choices per agent, set with /subagents; applies to every session. */
+	const overridesPath = join(agentDir, "subagents.json");
+	const effective = (agent: AgentDefinition) => applyOverride(agent, readOverrides(overridesPath)[agent.name]);
 	const jobs = new Map<string, Job>();
 	let seq = 0;
 	let session: { id: string; ctx: ExtensionContext } | undefined;
@@ -172,6 +173,15 @@ export default function subagents(pi: ExtensionAPI) {
 	let boardOpening: Promise<void> | undefined;
 	/** Whether this session dispatched anything, so quitting tells its board to exit. */
 	let dispatched = false;
+	/** Runs this process started and has not finished yet, for cleanup on shutdown. */
+	const live = new Set<string>();
+
+	// pi-subagent's own skill teaches the raw CLI; this extension's tool replaces it for the model.
+	pi.on("before_agent_start", (event) => {
+		const skills = event.systemPromptOptions.skills;
+		const index = skills.findIndex((s: any) => s.name === "subagent" && String(s.filePath ?? s.baseDir ?? "").includes("pi-subagent"));
+		if (index >= 0) skills.splice(index, 1);
+	});
 
 	const updateStatus = () => {
 		const running = [...jobs.values()].filter((j) => j.status === "running").length;
@@ -180,7 +190,7 @@ export default function subagents(pi: ExtensionAPI) {
 
 	/** Opens pi-board beside this pane unless it is already open, when Pi runs interactively inside Rex. */
 	const openBoard = (ctx: ExtensionContext, owner: string) => {
-		if (boardOwner || !ctx.hasUI || !process.env.REX_BLOCK || !existsSync(BOARD_BIN)) return;
+		if (!ctx.hasUI || !process.env.REX_BLOCK || !existsSync(BOARD_BIN)) return;
 		boardOpening ??= openBoardPane(owner).finally(() => {
 			boardOpening = undefined;
 		});
@@ -201,46 +211,50 @@ export default function subagents(pi: ExtensionAPI) {
 		}
 	};
 
-	const start = (ctx: ExtensionContext, chosen: AgentDefinition, task: string, cwd: string, sessionId: string | undefined, name: string, signal: AbortSignal, onProgress: (p: ChildProgress) => void) => {
+	/** Starts one run of an agent through pi-subagent and returns its handle. */
+	const start = async (ctx: ExtensionContext, chosen: AgentDefinition, task: string, cwd: string, name: string) => {
 		const agent = effective(chosen);
 		const parentSession = ctx.sessionManager.getSessionId();
-		const owner = boardOwner ?? parentSession;
 		dispatched = true;
-		openBoard(ctx, owner);
+		openBoard(ctx, parentSession);
 		const model = agent.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-		const args = ["--mode", "json", "-p"];
-		if (sessionId) args.push("--session", sessionId);
-		else args.push("--name", `subagent ${agent.name}: ${task.replace(/\s+/g, " ").slice(0, 60)}`);
-		if (model) args.push("--model", model);
-		args.push("--thinking", agent.thinking ?? pi.getThinkingLevel());
-		if (agent.tools) args.push("--tools", agent.tools.join(","));
-		if (agent.prompt) args.push("--append-system-prompt", agent.prompt);
-		args.push("--", task);
-		const invocation = piInvocation(args);
-		return runChild({
-			command: invocation.command,
-			args: invocation.args,
+		if (!model) throw new Error("No model for this subagent: set one with /subagents or select a model.");
+		const handle = await startRun(runs, {
+			name,
+			model,
+			thinking: agent.thinking ?? pi.getThinkingLevel(),
+			tools: agent.tools,
 			cwd,
-			env: {
-				...process.env,
-				[CHILD_ENV]: "1",
-				[BOARD_ENV.owner]: owner,
-				[BOARD_ENV.parent]: parentSession,
-				[BOARD_ENV.name]: name,
-				[BOARD_ENV.task]: task.slice(0, 300),
-			},
-			signal,
-			onProgress,
+			task,
+			parentSessionId: parentSession,
+			board: { owner: parentSession, name, task: task.slice(0, 300) },
 		});
+		live.add(handle);
+		return handle;
 	};
 
-	const recordUsage = (agent: string, r: ChildResult) => {
-		if (!r.turns || !r.provider || !r.model) return;
-		try {
-			pi.appendUsage({ kind: MESSAGE_TYPE, provider: r.provider, model: r.model, usage: r.usage as any, note: `${agent}: ${r.sessionId ?? ""}` });
-		} catch {
-			// The session may be gone.
+	/** Waits for a run, keeps its transcript, stops it, and records its usage in this session. */
+	const finish = async (agent: string, handle: string, signal: AbortSignal): Promise<Outcome> => {
+		const waited = await waitRun(runs, handle, { timeoutSec: WAIT_TIMEOUT_SEC, signal });
+		const childSession = readRun(runs, handle)?.childSessionId;
+		const usage = readUsage(agentDir, childSession);
+		const kept = await finishRun(runs, handle);
+		live.delete(handle);
+		if (usage && usage.model.includes("/") && (usage.tokens.input || usage.tokens.output)) {
+			const slash = usage.model.indexOf("/");
+			try {
+				pi.appendUsage({
+					kind: MESSAGE_TYPE,
+					provider: usage.model.slice(0, slash),
+					model: usage.model.slice(slash + 1),
+					usage: { ...usage.tokens, totalTokens: usage.tokens.input + usage.tokens.output + usage.tokens.cacheRead + usage.tokens.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usage.cost } } as any,
+					note: `${agent}: ${kept.sessionId ?? handle}`,
+				});
+			} catch {
+				// The session may be gone.
+			}
 		}
+		return { ...waited, ...kept, usage };
 	};
 
 	const names = AGENTS.map((a) => a.name);
@@ -248,11 +262,11 @@ export default function subagents(pi: ExtensionAPI) {
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate a task to a subagent: a separate Pi process with its own context, model and tools.",
+			"Delegate a task to a subagent: a separate Pi in its own tmux session (pi-subagent), with its own context, model and tools.",
 			...AGENTS.map((a) => `- ${a.name}: ${a.description}`),
 			"Give a self-contained task: the subagent sees none of this conversation.",
-			"background=false (default) waits for the answer. background=true returns a job id at once and delivers the answer as a message when the subagent finishes; use subagent_job to check, wait for or cancel it.",
-			"Every run is saved as a Pi session; pass sessionId (same agent, same cwd) to send a follow-up that keeps its context.",
+			"background=false (default) waits for the answer. background=true returns a job id at once and delivers the answer as a message when the subagent finishes.",
+			"While a background subagent works, subagent_job can steer it (send it a message it reads after its current step), check it, wait for it or cancel it. A finished subagent cannot be messaged.",
 		].join("\n"),
 		promptSnippet: "Delegate exploration, implementation or review to explore/worker/reviewer subagents",
 		parameters: Type.Object({
@@ -260,7 +274,6 @@ export default function subagents(pi: ExtensionAPI) {
 			task: Type.String({ description: "What the subagent should do and report, self-contained." }),
 			background: Type.Optional(Type.Boolean({ description: "Run in the background and deliver the answer later. Default false." })),
 			cwd: Type.Optional(Type.String({ description: "Working directory; defaults to this session's." })),
-			sessionId: Type.Optional(Type.String({ description: "Continue this earlier subagent session instead of starting a new one." })),
 		}),
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agent = agentOf(params.agent);
@@ -268,41 +281,41 @@ export default function subagents(pi: ExtensionAPI) {
 			const task = params.task.trim();
 			if (!task) throw new Error("subagent needs a non-empty task.");
 			const cwd = params.cwd || ctx.cwd;
-			// Print and JSON modes end when the agent settles, which would kill a background child.
+			// Print and JSON modes end when the agent settles, which would orphan a background run.
 			const background = params.background === true && ctx.hasUI;
 
 			if (!background) {
-				let last = 0;
-				const result = await start(ctx, agent, task, cwd, params.sessionId, agent.name, signal ?? new AbortController().signal, (p) => {
-					const now = Date.now();
-					if (now - last < 500) return;
-					last = now;
-					onUpdate?.({ content: [{ type: "text", text: `${agent.name} · ${p.tool ? `⚙ ${p.tool} · ` : ""}${usageLine(p)}` }], details: { agent: agent.name, status: "running" } });
-				});
-				recordUsage(agent.name, result);
-				return { content: [{ type: "text", text: resultText(agent.name, result) }], details: { agent: agent.name, status: result.status, sessionId: result.sessionId } };
+				const handle = await start(ctx, agent, task, cwd, agent.name);
+				const ticker = setInterval(() => {
+					const u = readUsage(agentDir, readRun(runs, handle)?.childSessionId);
+					onUpdate?.({ content: [{ type: "text", text: `${agent.name} (${handle}) · ${u?.tool ? `⚙ ${u.tool} · ` : ""}${usageLine(u)}` }], details: { agent: agent.name, status: "running", handle } });
+				}, PROGRESS_MS);
+				try {
+					const outcome = await finish(agent.name, handle, signal ?? new AbortController().signal);
+					return { content: [{ type: "text", text: resultText(agent.name, outcome) }], details: { agent: agent.name, status: outcome.status, handle, transcript: outcome.transcript } };
+				} finally {
+					clearInterval(ticker);
+				}
 			}
 
 			const id = `sa-${++seq}`;
+			const handle = await start(ctx, agent, task, cwd, `${agent.name} ${id}`);
 			const owningSession = ctx.sessionManager.getSessionId();
 			const controller = new AbortController();
-			const job: Job = { id, agent: agent.name, task, status: "running", startedAt: Date.now(), collected: false, controller, done: Promise.resolve() };
-			job.done = start(ctx, agent, task, cwd, params.sessionId, `${agent.name} ${id}`, controller.signal, (p) => {
-				job.progress = p;
-			}).then((result) => {
-				job.result = result;
+			const job: Job = { id, agent: agent.name, task, handle, status: "running", startedAt: Date.now(), collected: false, controller, done: Promise.resolve() };
+			job.done = finish(agent.name, handle, controller.signal).then((outcome) => {
+				job.outcome = outcome;
 				job.endedAt = Date.now();
-				job.status = controller.signal.aborted ? "cancelled" : result.status;
-				recordUsage(agent.name, result);
+				job.status = controller.signal.aborted ? "cancelled" : outcome.status;
 				updateStatus();
 				if (job.collected || job.status === "cancelled" || session?.id !== owningSession) return;
 				try {
 					pi.sendMessage(
 						{
 							customType: MESSAGE_TYPE,
-							content: `Background subagent ${id} (${agent.name}) ${job.status}. Task: ${task}\n\n${resultText(agent.name, result)}`,
+							content: `Background subagent ${id} (${agent.name}) ${job.status}. Task: ${task}\n\n${resultText(agent.name, outcome)}`,
 							display: true,
-							details: { jobId: id, agent: agent.name, status: job.status, sessionId: result.sessionId },
+							details: { jobId: id, agent: agent.name, status: job.status, transcript: outcome.transcript },
 						},
 						{ deliverAs: "steer", triggerTurn: true },
 					);
@@ -313,8 +326,8 @@ export default function subagents(pi: ExtensionAPI) {
 			jobs.set(id, job);
 			updateStatus();
 			return {
-				content: [{ type: "text", text: `Started background subagent ${id} (${agent.name}). Its answer will arrive as a message when it finishes; use subagent_job to check, wait for or cancel it.` }],
-				details: { agent: agent.name, status: "running", jobId: id },
+				content: [{ type: "text", text: `Started background subagent ${id} (${agent.name}, tmux pi-subagent-${handle}). Its answer will arrive as a message when it finishes; use subagent_job to steer, check, wait for or cancel it.` }],
+				details: { agent: agent.name, status: "running", jobId: id, handle },
 			};
 		},
 	});
@@ -322,17 +335,32 @@ export default function subagents(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent_job",
 		label: "Subagent job",
-		description: 'Inspect background subagents. Without id, lists them. With id: action "status" (default) shows the job and its answer once finished, "wait" blocks until it finishes, "cancel" stops it.',
+		description: [
+			"Inspect or steer background subagents. Without id, lists them. With id:",
+			'"status" (default) shows the job and its answer once finished; "wait" blocks until it finishes; "cancel" stops it;',
+			'"steer" sends message to the subagent while it works: it reads it after its current step. A finished subagent cannot be messaged.',
+		].join(" "),
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "Job id, such as sa-1." })),
-			action: Type.Optional(StringEnum(["status", "wait", "cancel"] as const)),
+			action: Type.Optional(StringEnum(["status", "wait", "cancel", "steer"] as const)),
+			message: Type.Optional(Type.String({ description: "For steer: what to tell the working subagent." })),
 		}),
 		async execute(_toolCallId, params, signal) {
-			const describe = (j: Job) => `${j.id} ${j.agent} [${j.status}, ${Math.round(((j.endedAt ?? Date.now()) - j.startedAt) / 1000)}s, ${usageLine(j.result ?? j.progress)}] ${j.task.slice(0, 80)}`;
+			const describe = (j: Job) => {
+				const u = j.outcome?.usage ?? readUsage(agentDir, readRun(runs, j.handle)?.childSessionId);
+				return `${j.id} ${j.agent} [${j.status}, ${Math.round(((j.endedAt ?? Date.now()) - j.startedAt) / 1000)}s, ${usageLine(u)}, tmux pi-subagent-${j.handle}] ${j.task.slice(0, 80)}`;
+			};
 			const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {} });
 			if (!params.id) return text(jobs.size ? [...jobs.values()].map(describe).join("\n") : "No background subagents in this session.");
 			const job = jobs.get(params.id);
 			if (!job) throw new Error(`No background subagent ${params.id}.`);
+			if (params.action === "steer") {
+				const message = params.message?.trim();
+				if (!message) throw new Error("steer needs a message.");
+				if (job.status !== "running") throw new Error(`${job.id} is ${job.status}; only a working subagent can be steered.`);
+				await steerRun(runs, job.handle, message);
+				return text(`Steered ${job.id} (${job.agent}): it reads the message after its current step.`);
+			}
 			if (params.action === "cancel") {
 				if (job.status === "running") job.controller.abort();
 				await job.done;
@@ -349,7 +377,7 @@ export default function subagents(pi: ExtensionAPI) {
 			}
 			if (job.status === "running") return text(describe(job));
 			job.collected = true;
-			return text(`${describe(job)}\n\n${job.result ? resultText(job.agent, job.result) : ""}`);
+			return text(`${describe(job)}\n\n${job.outcome ? resultText(job.agent, job.outcome) : ""}`);
 		},
 	});
 
@@ -433,10 +461,12 @@ export default function subagents(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (event, ctx) => {
 		const owner = ctx.sessionManager.getSessionId();
 		session = undefined;
-		const running = [...jobs.values()].filter((j) => j.status === "running");
-		for (const job of running) job.controller.abort();
-		await Promise.allSettled(running.map((j) => j.done));
+		// Stop every run this session started: abort the waits, then keep transcripts and stop the rest.
+		for (const job of jobs.values()) if (job.status === "running") job.controller.abort();
+		await Promise.allSettled([...jobs.values()].map((j) => j.done));
+		await Promise.allSettled([...live].map((handle) => finishRun(runs, handle)));
+		live.clear();
 		jobs.clear();
-		if (event.reason !== "reload" && dispatched && !boardOwner) markEnded(agentDir, owner);
+		if (event.reason !== "reload" && dispatched) markEnded(agentDir, owner);
 	});
 }

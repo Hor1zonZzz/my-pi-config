@@ -7,6 +7,10 @@
     "npm:@ogulcancelik/pi-herdr",
     "npm:@earendil-works/pi-voice",
     "npm:@router-for-me/pi-cliproxyapi-provider",
-    "git:github.com/johnlindquist/pi-emphasis"
+    "git:github.com/johnlindquist/pi-emphasis",
+    {
+      "source": "git:github.com/badlogic/pi-subagent",
+      "skills": []
+    }
   ]
 }

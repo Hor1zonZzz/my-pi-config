@@ -1,22 +1,12 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ChildUsage } from "./runner.ts";
 
 /**
- * The pi-board contract: every Pi process started for a board owner (a Claude session
- * or a Pi session that dispatched subagents) writes its live state to
- * `<agent-dir>/board/<session-id>.json`; the board draws the owner's records and exits
- * when `<agent-dir>/board/ended-<owner>` appears.
+ * The pi-board contract: every run started through this layer writes its live state to
+ * `<agent-dir>/board/<session-id>.json`, tagged with the owner from the run's `board.json`
+ * (a Claude session, or the Pi session that dispatched it); the board draws one owner's
+ * records and exits when `<agent-dir>/board/ended-<owner>` appears.
  */
-export const BOARD_ENV = {
-	/** Board owner id: the Claude session id, or the dispatching root Pi session id. */
-	owner: "PI_BOARD_OWNER",
-	/** Session id of the Pi that dispatched this one, when a Pi did. */
-	parent: "PI_BOARD_PARENT_SESSION",
-	name: "PI_BOARD_NAME",
-	task: "PI_BOARD_TASK",
-} as const;
-
 export type BoardStatus = "starting" | "running" | "idle" | "aborted" | "done";
 
 export interface BoardRecord {
@@ -34,7 +24,7 @@ export interface BoardRecord {
 	tool?: string;
 	error?: string;
 	turns: number;
-	tokens: Pick<ChildUsage, "input" | "output" | "cacheRead" | "cacheWrite">;
+	tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	cost: number;
 	startedAt: number;
 	updatedAt: number;
@@ -68,5 +58,23 @@ export function markEnded(agentDir: string, owner: string): void {
 		writeFileSync(endedMarker(agentDir, owner), "");
 	} catch {
 		// Best effort.
+	}
+}
+
+/** What a run's board record says about its model, current tool and usage so far. */
+export interface UsageSnapshot {
+	model: string;
+	tool?: string;
+	tokens: BoardRecord["tokens"];
+	cost: number;
+}
+
+export function readUsage(agentDir: string, sessionId: string | undefined): UsageSnapshot | undefined {
+	if (!sessionId) return undefined;
+	try {
+		const r = JSON.parse(readFileSync(join(boardDir(agentDir), `${sessionId}.json`), "utf8"));
+		return { model: r.model, tool: r.tool, tokens: r.tokens, cost: r.cost };
+	} catch {
+		return undefined;
 	}
 }

@@ -1,6 +1,6 @@
 # subagents
 
-Lets Pi delegate work to three subagents through one `subagent` tool. Each subagent is a separate `pi --mode json` process with its own context, model and tools. It replaces the external [`pi-subagent`](https://github.com/badlogic/pi-subagent) package.
+Lets Pi, and Claude Code through its `pi-explore` mod, delegate work to three subagents. Every run goes through [`pi-subagent`](https://github.com/badlogic/pi-subagent) by badlogic: it is a separate Pi in its own tmux session (`tmux attach -t pi-subagent-<handle>` shows it live). This extension wraps that CLI with fixed roles, steering, wake-up messages, usage accounting and pi-board.
 
 | Agent | Model | Thinking | Tools | Use it for |
 |---|---|---|---|---|
@@ -8,25 +8,32 @@ Lets Pi delegate work to three subagents through one `subagent` tool. Each subag
 | `worker` | `openai/gpt-6.3-astra` | medium | every tool your Pi has | One well-scoped change, tested |
 | `reviewer` | `google-ai-ultra/gemini-4-carbon` | high | `read`, `grep`, `find`, `ls`, `bash` | Reviewing a diff, commit or files; reports real defects only |
 
-The definitions live in `agents/*.md` as `key: value` frontmatter: `name`, `description`, `model`, `thinking` and `tools`. `inherit`, or leaving a key out, takes the dispatching session's value. The shipped agents add nothing to the child's system prompt: a child gets Pi's own prompt and the task. Text after the frontmatter, if you add any, is appended with `--append-system-prompt`. Edit the files here and reinstall; every `.md` file in that directory becomes an agent.
+The definitions live in `agents/*.md` as `key: value` frontmatter: `name`, `description`, `model`, `thinking` and `tools`. `inherit`, or leaving a key out, takes the dispatching session's value. A child gets Pi's own system prompt and the task, nothing more. Edit the files here and reinstall; every `.md` file in that directory becomes an agent.
 
 ## Changing models and thinking levels
 
-`/subagents` opens a menu: pick an agent, then change its model (Pi's own `/model` search box; Ctrl+R there resets just the model) or its thinking level, or reset it to the agent file's values. Rows marked 已改 differ from the file. The choice is saved in `<agent-dir>/subagents.json` (`{ "agents": { "worker": { "thinking": "high" } } }`, only changed fields), applies to every session and project from the next dispatch on, and survives reinstalling. Runs already going keep the settings they started with. The model that dispatches cannot pick a model or thinking level itself, and Claude Code's `pi-explore` is unaffected.
+`/subagents` opens a menu: pick an agent, then change its model (Pi's own `/model` search box; Ctrl+R there resets just the model) or its thinking level, or reset it to the agent file's values. Rows marked 已改 differ from the file. The choice is saved in `<agent-dir>/subagents.json` (`{ "agents": { "worker": { "thinking": "high" } } }`, only changed fields), applies to every session and project from the next dispatch on, and survives reinstalling. Runs already going keep the settings they started with. The model that dispatches cannot pick a model or thinking level itself, and Claude Code's `pi-explore` always uses DeepSeek Flash, high.
 
 ## Tools
 
-- `subagent { agent, task, background?, cwd?, sessionId? }`
-  - By default it waits and returns the answer. While the child runs, the tool row shows its current tool and its token use.
-  - `background: true` returns a job id (`sa-N`) at once. When the child finishes, its answer arrives as a message that wakes the session. Print and JSON modes always run in the foreground, because they exit once the agent settles.
-  - Every run is saved as a normal Pi session. The answer ends with its session id; passing that id back as `sessionId` sends a follow-up that keeps the child's context. Use the same agent and cwd.
-- `subagent_job { id?, action? }` lists background jobs and shows one (`status`), waits for it (`wait`) or stops it (`cancel`).
+- `subagent { agent, task, background?, cwd? }`
+  - By default it waits and returns the answer. While the run works, the tool row shows its current tool and its token use.
+  - `background: true` returns a job id (`sa-N`) at once. When the run finishes, its answer arrives as a message that wakes the session. Print and JSON modes always run in the foreground, because they exit once the agent settles.
+- `subagent_job { id?, action?, message? }` lists background jobs and shows one (`status`), waits for it (`wait`), stops it (`cancel`) or steers it (`steer` with `message`).
 
-Workers may run concurrently in the same directory, so give parallel workers disjoint files. Nothing stops the reviewer from changing files through `bash`; ask it only to review. Children cannot dispatch further subagents: `PI_SUBAGENT_CHILD=1` keeps the tool out of them. Each child's usage is added to the parent session's totals with `pi.appendUsage`. Running children are stopped on reload, session replacement and quit.
+Messages to a subagent are steering only: `steer` reaches a run that is still working (pi-subagent delivers it after the run's current step), and a finished run is refused. There is no follow-up after a run ends. When a run finishes, its transcript is copied into Pi's sessions (`<agent-dir>/sessions/--<cwd>--/<time>_<id>.jsonl`, also shown in `/resume`), then the run is stopped, which deletes pi-subagent's run directory. Its usage is added to the dispatching session with `pi.appendUsage`. Running jobs are stopped the same way on reload, session replacement and quit.
+
+Workers may run concurrently in the same directory, so give parallel workers disjoint files. Nothing stops the reviewer from changing files through `bash`; ask it only to review. pi-subagent refuses to start a run from inside another, and this extension registers no tool in a run.
+
+pi-subagent's own `subagent` skill, which teaches the raw CLI, is removed from the main Pi's system prompt so the model uses the `subagent` tool. Its `/subagent` command and footer widget stay available.
+
+## Claude Code
+
+`cli.ts` is the same layer as a command line for callers outside Pi; Claude Code's `pi-explore` mod runs `node ~/.pi/agent/extensions/subagents/cli.ts start|wait|steer|stop`, each printing one JSON object.
 
 ## pi-board
 
-A Pi process started with `PI_BOARD_OWNER` in its environment writes its live state to `<agent-dir>/board/<session-id>.json`: status, current tool, tokens and cost. Every child this extension starts gets that variable, and so does every Pi that Claude Code's `pi-explore` mod starts. When Pi runs interactively inside Rex and `~/.local/bin/pi-board` exists, the first dispatch opens the board in a pane on the right. Quitting Pi writes `<agent-dir>/board/ended-<session-id>`, and the board exits when it sees that file. Without Rex or `pi-board`, nothing opens. The record files are runtime-only state.
+Right after spawning, the wrapper writes `board.json` (owner, parent, name, task) into the run directory. A run reads it and writes its live state to `<agent-dir>/board/<session-id>.json`: status, current tool, tokens and cost. The owner is the dispatching Pi session, or the Claude Code session for `pi-explore`. When Pi runs interactively inside Rex and `~/.local/bin/pi-board` exists, the first dispatch opens the board in a pane on the right. Quitting Pi writes `<agent-dir>/board/ended-<session-id>`, and the board exits when it sees that file. The record files are runtime-only state.
 
 ## Tests
 
@@ -34,4 +41,4 @@ A Pi process started with `PI_BOARD_OWNER` in its environment writes its live st
 node --test extensions/subagents/*.test.ts
 ```
 
-They cover the agent file format and the shipped agent choices, and the JSON event stream runner against a stand-in `pi` process: usage totals, split records, failures, model errors and abort.
+They cover the agent file format and the shipped agent choices, `/subagents` overrides, and the wrapper against a stand-in pi-subagent CLI: spawn arguments, the board tag, wait results, steering only a working run, and keeping the transcript before stopping.

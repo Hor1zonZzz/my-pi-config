@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,12 +80,6 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const mplDir = join(agent, "extensions", "mpl");
 	await mkdir(mplDir, { recursive: true });
 	await writeFile(join(mplDir, "old.ts"), "previous mpl");
-	// A machine that still has the retired external pi-subagent package and its CLI link.
-	const retiredCheckout = join(agent, "git", "github.com", "badlogic", "pi-subagent");
-	await mkdir(retiredCheckout, { recursive: true });
-	await writeFile(join(retiredCheckout, "subagent.ts"), "retired cli");
-	await mkdir(join(agent, "bin"), { recursive: true });
-	await symlink("../git/github.com/badlogic/pi-subagent/subagent.ts", join(agent, "bin", "subagent"));
 
 	const deviceId = "00000000-0000-4000-8000-000000000001";
 	await writeFile(
@@ -98,7 +92,7 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 			defaultTools: ["+codemode"],
 			codemode: { mode: "only" },
 			subagents: { legacy: true },
-			packages: ["npm:my-custom-third-party-plugin", "git:github.com/badlogic/pi-subagent"],
+			packages: ["npm:my-custom-third-party-plugin"],
 		}),
 	);
 	// The installer must leave local credentials and the user's models.json untouched.
@@ -124,13 +118,8 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	assert.deepEqual(installed.defaultTools, ["+codemode"]);
 	assert.deepEqual(installed.codemode, { mode: "only" });
 	assert.equal(installed.subagents, undefined);
-	// The retired pi-subagent package is dropped from settings, and its checkout and link are backed up and removed.
-	assert.throws(() => lstatSync(join(agent, "bin", "subagent")));
-	assert.equal(existsSync(retiredCheckout), false);
-	assert.equal(
-		await readFile(join(agent, "backups", backup, "git", "github.com", "badlogic", "pi-subagent", "subagent.ts"), "utf8"),
-		"retired cli",
-	);
+	// subagents brings the pi-subagent package it wraps and links its CLI onto Pi's bash PATH.
+	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
 	assert.match(output, /backups\/my-pi-config-/);
 	for (const path of secrets) assert.equal(await readFile(join(agent, path), "utf8"), `synthetic untouched ${path}`);
 
@@ -140,6 +129,7 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	assert.deepEqual(
 		(await readFile(piLog, "utf8")).trim().split("\n"),
 		[
+			"git:github.com/badlogic/pi-subagent",
 			"npm:@earendil-works/pi-voice",
 			"npm:@router-for-me/pi-cliproxyapi-provider",
 			"git:github.com/johnlindquist/pi-emphasis",
@@ -148,8 +138,8 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const packages = installed.packages.map((entry: string | { source: string }) =>
 		typeof entry === "string" ? entry : entry.source,
 	);
-	assert.ok(!packages.includes("git:github.com/badlogic/pi-subagent"));
 	for (const source of [
+		"git:github.com/badlogic/pi-subagent",
 		"npm:@earendil-works/pi-voice",
 		"npm:@router-for-me/pi-cliproxyapi-provider",
 		"git:github.com/johnlindquist/pi-emphasis",
@@ -226,7 +216,7 @@ test("--list and --help exit cleanly without modifying agent dir or creating bac
 	assert.match(listOut, /herdr/);
 	assert.match(listOut, /\[套装\]/);
 	assert.match(listOut, /subagents/);
-	assert.doesNotMatch(listOut, /pi-subagent/);
+	assert.match(listOut, /pi-subagent/);
 
 	const helpOut = runInstall(["--help"]);
 	assert.match(helpOut, /--only/);
@@ -273,14 +263,6 @@ test("CLI parsing, plan resolution, settings merge, and display width unit check
 	assert.equal(synced.theme, "dark");
 	assert.deepEqual(synced.defaultTools, ["+codemode"]);
 	assert.deepEqual(synced.codemode, { mode: "only" });
-
-	// A retired package never survives a merge, even in add mode.
-	const withRetired = mergeSettings(
-		{ packages: [] },
-		{ packages: ["git:github.com/badlogic/pi-subagent", "npm:custom-user-pkg"] },
-		{ mode: "add", install: [], remove: [] },
-	);
-	assert.deepEqual(withRetired.packages, ["npm:custom-user-pkg"]);
 
 	assert.equal(displayWidth("ab中文"), 6);
 	assert.equal(displayWidth("\x1b[32m✓\x1b[0m 中文"), 6);

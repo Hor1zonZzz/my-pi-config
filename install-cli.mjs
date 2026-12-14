@@ -86,7 +86,12 @@ export const COMPONENTS = [
 		group: "extensions",
 		extPath: "subagents",
 		kind: "dir",
-		summary: "explore / worker / reviewer 子代理（subagent 工具）",
+		bundle: true,
+		package: "git:github.com/badlogic/pi-subagent",
+		updateLatest: true,
+		subagentBin: true,
+		summary: "explore / worker / reviewer 子代理（封装 pi-subagent，自动更新）",
+		details: "套装包含: extensions/subagents + git:github.com/badlogic/pi-subagent + bin/subagent CLI 软链",
 	},
 	{
 		id: "tps",
@@ -149,8 +154,6 @@ export const LATEST_PACKAGE_SOURCES = COMPONENTS.filter((c) => c.updateLatest).m
 );
 // Settings keys of retired components; every install drops them.
 export const RETIRED_SETTINGS_KEYS = ["subagents"];
-// Packages this repository used to install; every install drops them from settings.json.
-export const RETIRED_PACKAGE_SOURCES = new Set(["git:github.com/badlogic/pi-subagent"]);
 
 function getPackageSource(entry) {
 	if (typeof entry === "string") return entry;
@@ -195,6 +198,9 @@ export function detectInstalled(agentDir) {
 			found = true;
 		}
 		if (comp.package && pkgSources.has(comp.package)) {
+			found = true;
+		}
+		if (comp.subagentBin && pathExistsOrSymlink(join(agentDir, "bin", "subagent"))) {
 			found = true;
 		}
 		if (comp.promptFile && pathExistsOrSymlink(join(agentDir, "prompts", comp.promptFile))) {
@@ -434,9 +440,7 @@ export function mergeSettings(sourceSettings, currentSettings, plan) {
 		}
 	}
 
-	const currentPackages = (Array.isArray(currentSettings?.packages) ? currentSettings.packages : []).filter(
-		(entry) => !RETIRED_PACKAGE_SOURCES.has(getPackageSource(entry)),
-	);
+	const currentPackages = Array.isArray(currentSettings?.packages) ? currentSettings.packages : [];
 	const installPkgSources = plan.install
 		.map((id) => COMPONENT_MAP.get(id)?.package)
 		.filter(Boolean);

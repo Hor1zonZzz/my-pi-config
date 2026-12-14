@@ -25,7 +25,7 @@
 - `background-task/` — 为每个 session 提供位于 `~/.pi/agent/scratchpad/<session-id>/` 的 scratchpad 目录，并新增 `background_task`、`wait_background` 与 `monitor` 工具：长耗时 shell 命令在后台运行、不阻塞主循环，结束时以 steer 消息把退出码和日志末尾送回会话；在 TUI 与 RPC 会话中还会接管 `bash`，默认在前台等待完成，但一旦有新的用户插话消息（steer）到达就立刻原地转入后台运行（不杀进程），处理完插话后模型还可通过 `wait_background` 重新挂起等待（同样随时可被下一次插话秒断，默认每 4m30s 汇报一次进度以保 prompt cache），也可通过 `PI_BASH_BACKGROUND_AFTER_MS` 额外开启超时自动转后台；`/bg` 和底栏 `bg`/`mon` 入口可列出、查看输出或停止任务（[详细说明](extensions/background-task/README.md)）
 - `memory/` — 按项目管理记忆。会话开始时冻结精简索引，`memory` 工具读写 `/memories` 下的笔记，也能按关键词搜索本项目的历史会话。独立运行的 Dream 直接保留偏好、纠正、决定和安全边界，普通经验需两个不同会话印证。`/memory` 管理开关、笔记、Dream 和调用历史（[详细说明](extensions/memory/README.md)）。
 - `codex-statusline/` — 在 Codex TUI 中自动显示当前账号与周额度剩余比例；`openai` ChatGPT 登录时显示其账号、邮箱相同的 Codex 登录的周额度以及额度用尽状态；同一 agent 目录内的 session 共享五分钟账号/用户额度缓存（[详细说明](extensions/codex-statusline/README.zh-CN.md)）
-- `subagents/` — `subagent` 工具：`explore`（DeepSeek Flash，只读）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon）各自作为独立的 Pi 进程运行，可前台等待，也可后台运行并在完成时发消息唤醒会话，运行状态会上报给 pi-board。取代外部的 `pi-subagent` 包（[详情](extensions/subagents/README.md)）
+- `subagents/` — `subagent` 工具：`explore`（DeepSeek Flash，只读）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon）各自作为独立的 Pi 进程运行，可前台等待，也可后台运行并在完成时发消息唤醒会话，运行状态会上报给 pi-board；`/subagents` 可修改每个 agent 的模型和思考等级，对所有会话生效。取代外部的 `pi-subagent` 包（[详情](extensions/subagents/README.md)）
 
 ## Pi 兼容性
 

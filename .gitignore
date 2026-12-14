@@ -28,6 +28,7 @@ git/
 tmp/
 scratchpad/
 board/
+subagents.json
 /memory/
 
 # OS and editor files

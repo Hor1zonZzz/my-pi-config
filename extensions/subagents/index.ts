@@ -3,10 +3,13 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, ModelSelectorComponent } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { type AgentDefinition, loadAgents } from "./agents.ts";
+import { type AgentDefinition, loadAgents, THINKING_LEVELS, type ThinkingLevel } from "./agents.ts";
 import { BOARD_ENV, type BoardRecord, markEnded, writeRecord } from "./board.ts";
+import { applyOverride, readOverrides, setOverride, writeOverrides } from "./config.ts";
 import { type ChildProgress, type ChildResult, runChild } from "./runner.ts";
 
 const AGENTS = loadAgents(join(dirname(fileURLToPath(import.meta.url)), "agents"));
@@ -71,6 +74,9 @@ function agentOf(name: string): AgentDefinition | undefined {
 
 export default function subagents(pi: ExtensionAPI) {
 	const agentDir = getAgentDir();
+	/** The user's model and thinking choices per agent, set with /subagents; applies to every session. */
+	const overridesPath = join(agentDir, "subagents.json");
+	const effective = (agent: AgentDefinition) => applyOverride(agent, readOverrides(overridesPath)[agent.name]);
 	const isChild = process.env[CHILD_ENV] === "1";
 	const boardOwner = process.env[BOARD_ENV.owner];
 
@@ -195,7 +201,8 @@ export default function subagents(pi: ExtensionAPI) {
 		}
 	};
 
-	const start = (ctx: ExtensionContext, agent: AgentDefinition, task: string, cwd: string, sessionId: string | undefined, name: string, signal: AbortSignal, onProgress: (p: ChildProgress) => void) => {
+	const start = (ctx: ExtensionContext, chosen: AgentDefinition, task: string, cwd: string, sessionId: string | undefined, name: string, signal: AbortSignal, onProgress: (p: ChildProgress) => void) => {
+		const agent = effective(chosen);
 		const parentSession = ctx.sessionManager.getSessionId();
 		const owner = boardOwner ?? parentSession;
 		dispatched = true;
@@ -343,6 +350,78 @@ export default function subagents(pi: ExtensionAPI) {
 			if (job.status === "running") return text(describe(job));
 			job.collected = true;
 			return text(`${describe(job)}\n\n${job.result ? resultText(job.agent, job.result) : ""}`);
+		},
+	});
+
+	// ---- /subagents: pick an agent, then change its model or thinking level, or reset it. ----
+	const describeAgent = (ctx: ExtensionCommandContext, agent: AgentDefinition) => {
+		const e = effective(agent);
+		const model = e.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "inherit");
+		const changed = e.model !== agent.model || e.thinking !== agent.thinking;
+		return `${agent.name.padEnd(9)} ${model} · ${e.thinking ?? "inherit"}${changed ? "   已改" : ""}`;
+	};
+	const save = (ctx: ExtensionCommandContext, name: string, patch: Parameters<typeof setOverride>[2]) => {
+		try {
+			writeOverrides(overridesPath, setOverride(readOverrides(overridesPath), name, patch));
+			const agent = agentOf(name)!;
+			ctx.ui.notify(`✓ ${describeAgent(ctx, agent).replace(/\s+已改$/, "").replace(/\s+/, " 改为 ")}，下次派发生效`, "info");
+		} catch (error) {
+			ctx.ui.notify(`没能保存：${error instanceof Error ? error.message : String(error)}`, "error");
+		}
+	};
+	const pickModel = async (ctx: ExtensionCommandContext, current: string | undefined) => {
+		const slash = current?.indexOf("/") ?? -1;
+		const currentModel = current && slash > 0 ? ctx.modelRegistry.find(current.slice(0, slash), current.slice(slash + 1)) : undefined;
+		// Pi's own /model selector, backed by this session's model registry (as /btw-model does).
+		const runtime = {
+			getAvailableSnapshot: () => ctx.modelRegistry.getAvailable(),
+			getModel: (provider: string, id: string) => ctx.modelRegistry.find(provider, id),
+			refresh: async () => ({ errors: new Map<string, string>(), aborted: false }),
+			getError: () => ctx.modelRegistry.getError(),
+		};
+		return ctx.ui.custom<{ kind: "select"; model: Model<Api> } | { kind: "reset" } | undefined>((tui, _theme, _keys, done) => {
+			const selector = new ModelSelectorComponent(tui, currentModel ?? ctx.model, runtime as never, ctx.scopedModels, (model) => done({ kind: "select", model }), () => done(undefined));
+			const handle = selector.handleInput.bind(selector);
+			selector.handleInput = (data: string) => {
+				if (matchesKey(data, "ctrl+r")) return done({ kind: "reset" });
+				handle(data);
+			};
+			return selector;
+		});
+	};
+
+	pi.registerCommand("subagents", {
+		description: "Change each subagent's model or thinking level (saved for every session)",
+		handler: async (_args, ctx) => {
+			if (!ctx.hasUI) {
+				ctx.ui.notify("/subagents needs the interactive UI.", "warning");
+				return;
+			}
+			const rows = AGENTS.map((a) => describeAgent(ctx, a));
+			const pickedRow = await ctx.ui.select("子 agent（回车选择，Esc 取消）", rows);
+			if (!pickedRow) return;
+			const agent = AGENTS[rows.indexOf(pickedRow)]!;
+			const e = effective(agent);
+			const actions = [
+				`模型        ${e.model ?? "inherit"}`,
+				`思考等级    ${e.thinking ?? "inherit"}`,
+				`恢复默认    ${agent.model ?? "inherit"} · ${agent.thinking ?? "inherit"}`,
+			];
+			const action = await ctx.ui.select(agent.name, actions);
+			if (!action) return;
+			if (action === actions[0]) {
+				const picked = await pickModel(ctx, e.model);
+				if (!picked) return;
+				if (picked.kind === "reset") return save(ctx, agent.name, { model: null });
+				return save(ctx, agent.name, { model: `${picked.model.provider}/${picked.model.id}` });
+			}
+			if (action === actions[1]) {
+				const levels = THINKING_LEVELS.map((l) => (l === e.thinking ? `${l}   当前` : l));
+				const level = await ctx.ui.select(`${agent.name} 的思考等级`, levels);
+				if (!level) return;
+				return save(ctx, agent.name, { thinking: level.split(/\s+/)[0] as ThinkingLevel });
+			}
+			return save(ctx, agent.name, { model: null, thinking: null });
 		},
 	});
 

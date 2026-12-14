@@ -1,7 +1,6 @@
 ---
 name: explore
-description: Read-only investigation of a codebase; answers questions with path:line evidence. Safe to run several at once.
+description: Investigates a codebase and answers questions with path:line evidence.
 model: deepseek/deepseek-flash
 thinking: high
-tools: read, grep, find, ls
 ---

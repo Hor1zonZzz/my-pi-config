@@ -4,9 +4,9 @@ Lets Pi, and Claude Code through its `pi-explore` mod, delegate work to three su
 
 | Agent | Model | Thinking | Tools | Use it for |
 |---|---|---|---|---|
-| `explore` | `deepseek/deepseek-flash` | high | `read`, `grep`, `find`, `ls` | Read-only investigation; answers carry `path:line` evidence |
+| `explore` | `deepseek/deepseek-flash` | high | every tool your Pi has | Investigation; answers carry `path:line` evidence |
 | `worker` | `openai/gpt-6.3-astra` | medium | every tool your Pi has | One well-scoped change, tested |
-| `reviewer` | `google-ai-ultra/gemini-4-carbon` | high | `read`, `grep`, `find`, `ls`, `bash` | Reviewing a diff, commit or files; reports real defects only |
+| `reviewer` | `google-ai-ultra/gemini-4-carbon` | high | every tool your Pi has | Reviewing a diff, commit or files; reports real defects |
 
 The definitions live in `agents/*.md` as `key: value` frontmatter: `name`, `description`, `model`, `thinking` and `tools`. `inherit`, or leaving a key out, takes the dispatching session's value. A child gets Pi's own system prompt and the task, nothing more. Edit the files here and reinstall; every `.md` file in that directory becomes an agent.
 
@@ -23,7 +23,7 @@ The definitions live in `agents/*.md` as `key: value` frontmatter: `name`, `desc
 
 Messages to a subagent are steering only: `steer` reaches a run that is still working (pi-subagent delivers it after the run's current step), and a finished run is refused. There is no follow-up after a run ends. When a run finishes, its transcript is copied into Pi's sessions (`<agent-dir>/sessions/--<cwd>--/<time>_<id>.jsonl`, also shown in `/resume`), then the run is stopped, which deletes pi-subagent's run directory. Its usage is added to the dispatching session with `pi.appendUsage`. Running jobs are stopped the same way on reload, session replacement and quit.
 
-Workers may run concurrently in the same directory, so give parallel workers disjoint files. Nothing stops the reviewer from changing files through `bash`; ask it only to review. pi-subagent refuses to start a run from inside another, and this extension registers no tool in a run.
+Workers may run concurrently in the same directory, so give parallel workers disjoint files. No agent is limited to reading: every one can change files, so ask explore and reviewer only to look. pi-subagent refuses to start a run from inside another, and this extension registers no tool in a run.
 
 pi-subagent's own `subagent` skill, which teaches the raw CLI, is removed from the main Pi's system prompt so the model uses the `subagent` tool. Its `/subagent` command and footer widget stay available.
 

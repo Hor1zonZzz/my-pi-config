@@ -11,13 +11,11 @@ test("shipped agents use the models, thinking levels and tools the user chose", 
 	assert.deepEqual(Object.keys(agents).sort(), ["explore", "reviewer", "worker"]);
 	assert.equal(agents.explore.model, "deepseek/deepseek-flash");
 	assert.equal(agents.explore.thinking, "high");
-	assert.deepEqual(agents.explore.tools, ["read", "grep", "find", "ls"]);
 	assert.equal(agents.worker.model, "openai/gpt-6.3-astra");
 	assert.equal(agents.worker.thinking, "medium");
-	assert.equal(agents.worker.tools, undefined, "worker keeps every tool the user's Pi has");
+	for (const agent of Object.values(agents)) assert.equal(agent.tools, undefined, `${agent.name} keeps every tool the user's Pi has`);
 	assert.equal(agents.reviewer.model, "google-ai-ultra/gemini-4-carbon");
 	assert.equal(agents.reviewer.thinking, "high");
-	assert.ok(!agents.reviewer.tools?.includes("edit") && !agents.reviewer.tools?.includes("write"));
 });
 
 test("inherit leaves model, thinking and tools to the dispatching session", () => {

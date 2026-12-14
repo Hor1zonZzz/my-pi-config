@@ -6,7 +6,7 @@
 
 ## 包含内容
 
-- `settings.json` — 默认思考等级、主题与可安装的 Pi 包（不指定默认模型，安装时保留本机已选的默认模型），包括 Herdr 工具集成、Pi Voice（本地语音转文字，提供录音快捷键和 `transcribe_file` 工具）、[`pi-subagent`](https://github.com/badlogic/pi-subagent)（在 tmux 中运行、可观察的 subagent，通过 `subagent` 命令行和其自带技能驱动），以及 [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider)（注册 CLIProxyAPI 模型，通过 `/login cliproxyapi` 配置）。Pi 0.99.0 起内置 MCP 支持，本仓库不再包含独立的 MCP 适配器。
+- `settings.json` — 默认思考等级、主题与可安装的 Pi 包（不指定默认模型，安装时保留本机已选的默认模型），包括 Herdr 工具集成、Pi Voice（本地语音转文字，提供录音快捷键和 `transcribe_file` 工具），以及 [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider)（注册 CLIProxyAPI 模型，通过 `/login cliproxyapi` 配置）。Pi 0.99.0 起内置 MCP 支持，本仓库不再包含独立的 MCP 适配器。
 - `extensions/` — 本地扩展
 - `prompts/` — 本地通用提示词模板，包括可手动选择是否探索仓库的 `/understand` 与 `/explore-understand`
 - `skills/` — 远端受管的技能缓存；Herdr 会在安装期间从其上游 Git 仓库刷新
@@ -25,6 +25,7 @@
 - `background-task/` — 为每个 session 提供位于 `~/.pi/agent/scratchpad/<session-id>/` 的 scratchpad 目录，并新增 `background_task`、`wait_background` 与 `monitor` 工具：长耗时 shell 命令在后台运行、不阻塞主循环，结束时以 steer 消息把退出码和日志末尾送回会话；在 TUI 与 RPC 会话中还会接管 `bash`，默认在前台等待完成，但一旦有新的用户插话消息（steer）到达就立刻原地转入后台运行（不杀进程），处理完插话后模型还可通过 `wait_background` 重新挂起等待（同样随时可被下一次插话秒断，默认每 4m30s 汇报一次进度以保 prompt cache），也可通过 `PI_BASH_BACKGROUND_AFTER_MS` 额外开启超时自动转后台；`/bg` 和底栏 `bg`/`mon` 入口可列出、查看输出或停止任务（[详细说明](extensions/background-task/README.md)）
 - `memory/` — 按项目管理记忆。会话开始时冻结精简索引，`memory` 工具读写 `/memories` 下的笔记，也能按关键词搜索本项目的历史会话。独立运行的 Dream 直接保留偏好、纠正、决定和安全边界，普通经验需两个不同会话印证。`/memory` 管理开关、笔记、Dream 和调用历史（[详细说明](extensions/memory/README.md)）。
 - `codex-statusline/` — 在 Codex TUI 中自动显示当前账号与周额度剩余比例；`openai` ChatGPT 登录时显示其账号、邮箱相同的 Codex 登录的周额度以及额度用尽状态；同一 agent 目录内的 session 共享五分钟账号/用户额度缓存（[详细说明](extensions/codex-statusline/README.zh-CN.md)）
+- `subagents/` — `subagent` 工具：`explore`（DeepSeek Flash，只读）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon）各自作为独立的 Pi 进程运行，可前台等待，也可后台运行并在完成时发消息唤醒会话，运行状态会上报给 pi-board。取代外部的 `pi-subagent` 包（[详情](extensions/subagents/README.md)）
 
 ## Pi 兼容性
 
@@ -45,7 +46,6 @@ cd my-pi-config
 - **打包套装（`[套装]`）**：
   - `herdr` — `extensions/herdr/` + `npm:@ogulcancelik/pi-herdr` 包 + `skills/herdr` 与 `skills/herdr-pi-reference`
   - `inline-chart` — `extensions/inline-chart/` + Rust `inline-chart-engine` 渲染引擎
-  - `pi-subagent` — `git:github.com/badlogic/pi-subagent` 包 + `bin/subagent` CLI 软链
 - **独立可选组件**：其余本地扩展（`background-task`、`btw`、`codex-statusline`、`esc-clear`、`memory`、`notify`、`questionnaire`、`tps`）、外部包（`pi-annotate`、`pi-voice`、`pi-cliproxyapi-provider`、`pi-emphasis`）和提示词模板（`understand`、`explore-understand`）均可单独勾选。
 - **快捷键**：`↑`/`↓` 或 `j`/`k` 移动，`Space` 勾选/取消，`a` 全选/清空，`i` 载入当前已安装项，`Enter` 确认（若将移除已安装项会先显示预览并二次确认），`q`/`Esc` 退出。
 
@@ -55,14 +55,14 @@ cd my-pi-config
 ./install.sh --list                               # 查看所有组件、套装内容及当前安装状态
 ./install.sh --all                                # 全量安装（同步模式）
 ./install.sh --only memory,btw,esc-clear          # 仅保留选中项，其余本仓库组件先备份再移除（同步模式）
-./install.sh --add inline-chart,pi-subagent       # 增量安装/更新指定项，不动其他已安装组件
+./install.sh --add inline-chart,subagents        # 增量安装/更新指定项，不动其他已安装组件
 ./install.sh --all --exclude herdr,pi-voice       # 全量安装但排除指定项
 ./install.sh --remove pi-emphasis                 # 仅移除指定本仓库组件（先备份），保留其他项
 ```
 
 `<列表>` 支持逗号分隔或重复传入，也支持分组别名：`all`、`extensions`、`packages`、`prompts`。
 
-安装程序会在替换或移除受管文件之前，在 `~/.pi/agent/backups/` 下创建带时间戳的备份。它不设置模型覆盖项，不会修改本机的 `models.json`，并会保留 `settings.json` 中非本仓库管理的第三方包。仅当选中 `herdr` 时，才会从上游 `master` 分支刷新 Herdr 技能并安装 `herdr` 与 `herdr-pi-reference` 技能（远端不可用时回退本地缓存）；当 Pi 在 Herdr 内启动时，本地集成检查器会在 Herdr 的 Pi 集成缺失或过旧时发出警告，绝不会自动安装或更新由 Herdr 管理的集成。同步模式下还会先备份、再删除已退役的 `extensions/plan-mode/`、`extensions/code-mode/`、`extensions/hairline/`、`extensions/codex-fast-toggle/`、`extensions/codex-server-compaction/`、`extensions/codex-accounts/`、旧的全局 `codex-fast.json`、已退役的外部 `pi-openai-server-compaction` Git 包 checkout 以及旧本地 subagent 扩展及其代理与工作流提示词。仅当选中 `pi-subagent` 时，才会把 `~/.pi/agent/bin/subagent` 链接到 `pi-subagent` 包的 checkout（`pi-subagent` 需要 tmux 和 Node.js 22.19 或更新版本）。重启 Pi 或运行：
+安装程序会在替换或移除受管文件之前，在 `~/.pi/agent/backups/` 下创建带时间戳的备份。它不设置模型覆盖项，不会修改本机的 `models.json`，并会保留 `settings.json` 中非本仓库管理的第三方包。仅当选中 `herdr` 时，才会从上游 `master` 分支刷新 Herdr 技能并安装 `herdr` 与 `herdr-pi-reference` 技能（远端不可用时回退本地缓存）；当 Pi 在 Herdr 内启动时，本地集成检查器会在 Herdr 的 Pi 集成缺失或过旧时发出警告，绝不会自动安装或更新由 Herdr 管理的集成。同步模式下还会先备份、再删除已退役的 `extensions/plan-mode/`、`extensions/code-mode/`、`extensions/hairline/`、`extensions/codex-fast-toggle/`、`extensions/codex-server-compaction/`、`extensions/codex-accounts/`、旧的全局 `codex-fast.json`、已退役的外部 `pi-openai-server-compaction` Git 包 checkout、旧本地 subagent 扩展及其代理与工作流提示词，以及已退役的外部 `pi-subagent` 包 checkout 和 `~/.pi/agent/bin/subagent` 软链。每次安装都会从 `settings.json.packages` 中去掉 `git:github.com/badlogic/pi-subagent`。重启 Pi 或运行：
 
 ```text
 /reload
@@ -70,11 +70,11 @@ cd my-pi-config
 
 `settings.json` 中声明的包依赖由 Pi 在启动时安装。请单独完成身份认证；本仓库有意不包含凭据。
 
-安装脚本会仅对本次选中且需要自动更新的包（Pi Voice、`pi-subagent`、`pi-cliproxyapi-provider`、`pi-emphasis`）运行 `pi update --extension`：未安装时直接安装，已安装时更新到最新版；更新失败只打印警告，不会中断安装。
+安装脚本会仅对本次选中且需要自动更新的包（Pi Voice、`pi-cliproxyapi-provider`、`pi-emphasis`）运行 `pi update --extension`：未安装时直接安装，已安装时更新到最新版；更新失败只打印警告，不会中断安装。
 
 仅当选中 `inline-chart` 时，安装脚本才会同步（或在缺少预编译产物时编译）本地 `inline-chart` 的 Rust 渲染引擎到 `~/.pi/agent/extensions/inline-chart/bin/inline-chart-engine`，并清理旧的 `mpl` 扩展。
 
-安装脚本会保留 Pi 用于 ChatGPT 登录的运行时 `deviceId` 和本机已选的默认 provider 与模型，并保留已退役的 `/codex-accounts` 扩展留下的两套本机账号库。
+安装脚本会保留本机 `settings.json` 中本仓库不设置的所有键（例如 `defaultTools`、`codemode`），包括 Pi 用于 ChatGPT 登录的运行时 `deviceId` 和本机已选的默认 provider 与模型，并保留已退役的 `/codex-accounts` 扩展留下的两套本机账号库。
 
 ## 常用命令
 
@@ -82,8 +82,6 @@ cd my-pi-config
 /understand [requirement]
 /explore-understand [requirement]
 ```
-
-`/subagent`（来自 `pi-subagent`）用于选择运行中的 subagent 并接入它的 tmux 会话。
 
 `/understand` 直接澄清需求；`/explore-understand` 会明确先对仓库进行有针对性的只读探索。两者都会在开始实现前等待确认。
 

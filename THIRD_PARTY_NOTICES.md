@@ -11,12 +11,6 @@ Upstream project: <https://github.com/earendil-works/pi>
 
 License: see `licenses/pi-LICENSE`.
 
-## pi-subagent
-
-`settings.json` installs [`pi-subagent`](https://github.com/badlogic/pi-subagent)
-as a Pi git package; `install.sh` only links its `subagent.ts` CLI into
-`<agent-dir>/bin/`. This repository does not vendor its source.
-
 ## Herdr skill
 
 `install.sh` downloads the Herdr `SKILL.md` from the upstream repository at

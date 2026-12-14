@@ -6,7 +6,7 @@ English | [中文文档](README.zh-CN.md)
 
 ## Included
 
-- `settings.json` — the default thinking level, theme, and installable Pi packages (no default model: the installer keeps the one already chosen locally), including the Herdr tool integration, Pi Voice (local speech-to-text with a recording shortcut and the `transcribe_file` tool), [`pi-subagent`](https://github.com/badlogic/pi-subagent) (observable subagents in tmux, driven by a `subagent` CLI and its bundled skill), and [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider) (registers CLIProxyAPI models; configure it with `/login cliproxyapi`). MCP support is built into Pi 0.99.0 and later; the separate MCP adapter is no longer included.
+- `settings.json` — the default thinking level, theme, and installable Pi packages (no default model: the installer keeps the one already chosen locally), including the Herdr tool integration, Pi Voice (local speech-to-text with a recording shortcut and the `transcribe_file` tool), [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider) (registers CLIProxyAPI models; configure it with `/login cliproxyapi`). MCP support is built into Pi 0.99.0 and later; the separate MCP adapter is no longer included.
 - `extensions/` — local extensions
 - `prompts/` — local general-purpose prompt templates, including `/understand` and `/explore-understand` for manually controlled requirement alignment
 - `skills/` — remote-managed skill caches; Herdr is refreshed from its upstream
@@ -26,6 +26,7 @@ English | [中文文档](README.zh-CN.md)
 - `background-task/` — gives each session a scratchpad under `~/.pi/agent/scratchpad/<session-id>/` and adds the `background_task` tool, which runs long shell commands without blocking the agent and steers their exit code and log tail back into the session (and asks the model to check a task every 10 minutes while it runs), the `wait` tool, which parks waiting for a specific or any running background task (including `bash` commands and `grep` searches that moved to the background) and wakes immediately on completion, a new user steering message (leaving tasks running), or a 4m30s cache-friendly progress window, plus the `monitor` tool, which delivers each stdout line of a watch script as an event (and reports a monitor still silent after 5 minutes once); in TUI and RPC sessions it also takes over `bash` and `grep` so a call still running after 3 seconds (`PI_BASH_BACKGROUND_AFTER_MS`, `0` disables) or when a new user steering message arrives moves to the background without being stopped and its result is reported later; `/bg` and the focusable `bg`/`mon` footer entries list, stop, or show the output of tasks and monitors ([details](extensions/background-task/README.md))
 - `memory/` — per-project memory with a compact index frozen at session start. The `memory` tool reads and edits notes under `/memories` and searches past project sessions. A detached Dream worker reviews recent sessions, saves preferences, corrections, decisions and safety constraints immediately, and waits for a second session before adding ordinary experience. `/memory` manages notes, switches, dreams and call history ([details](extensions/memory/README.md)).
 - `codex-statusline/` — automatically shows the current Codex account and weekly quota remaining in the TUI, and for the `openai` ChatGPT login its account, the matching Codex login's weekly quota, and a reached usage limit; sessions sharing an agent directory reuse a five-minute per-account/user quota cache ([details](extensions/codex-statusline/README.md))
+- `subagents/` — the `subagent` tool: `explore` (DeepSeek Flash, read-only), `worker` (GPT-6.3 Astra) and `reviewer` (Gemini 4 Carbon) run as separate Pi processes, in the foreground or in the background with a wake-up message on completion, and report live state to pi-board. Replaces the external `pi-subagent` package ([details](extensions/subagents/README.md))
 
 ## Pi compatibility
 
@@ -46,7 +47,6 @@ Running `./install.sh` in an interactive terminal opens a space-to-toggle multi-
 - **Bundled components**:
   - `herdr` — `extensions/herdr/`, `npm:@ogulcancelik/pi-herdr`, and the `herdr` + `herdr-pi-reference` skills
   - `inline-chart` — `extensions/inline-chart/` and the Rust `inline-chart-engine` binary
-  - `pi-subagent` — `git:github.com/badlogic/pi-subagent` and the `bin/subagent` CLI symlink
 - **Standalone components**: each remaining local extension (`background-task`, `btw`, `codex-statusline`, `esc-clear`, `memory`, `notify`, `questionnaire`, `tps`), external package (`pi-annotate`, `pi-voice`, `pi-cliproxyapi-provider`, `pi-emphasis`), and prompt (`understand`, `explore-understand`) can be selected individually.
 - **TUI shortcuts**: `↑`/`↓` or `j`/`k` to move, `Space` to toggle, `a` to select/clear all, `i` to load currently installed items, `Enter` to confirm (asks before removing any currently installed item), `q`/`Esc` to cancel.
 
@@ -56,7 +56,7 @@ CLI flags are supported for non-interactive or scripted installs (running `./ins
 ./install.sh --list                               # List components, bundles, and installed status
 ./install.sh --all                                # Install everything (sync mode)
 ./install.sh --only memory,btw,esc-clear          # Sync to only these items (unselected repo items are backed up and removed)
-./install.sh --add inline-chart,pi-subagent       # Incrementally install/update without touching other installed items
+./install.sh --add inline-chart,subagents        # Incrementally install/update without touching other installed items
 ./install.sh --all --exclude herdr,pi-voice       # Install all except excluded items
 ./install.sh --remove pi-emphasis                 # Remove only the specified repo-managed items (after backup)
 ```
@@ -64,7 +64,7 @@ CLI flags are supported for non-interactive or scripted installs (running `./ins
 Comma-separated lists also accept group aliases: `all`, `extensions`, `packages`, and `prompts`.
 
 The installer creates a timestamped backup under `~/.pi/agent/backups/` before
-replacing or removing managed files. It preserves Pi's runtime `deviceId` for ChatGPT login, the locally chosen
+replacing or removing managed files. It keeps every local `settings.json` key this repository does not set (such as `defaultTools` or `codemode`), including Pi's runtime `deviceId` for ChatGPT login, the locally chosen
 default provider and model (which this repository does not set), any user-added third-party entries in `settings.json.packages`,
 and leaves the credential vaults of the retired `/codex-accounts` extension untouched. It sets no model overrides and
 never modifies the local `models.json`. When `herdr` is selected, it refreshes the Herdr skill from upstream `master`, installs it
@@ -79,12 +79,11 @@ retired `extensions/plan-mode/`, `extensions/code-mode/`, `extensions/hairline/`
 `extensions/codex-accounts/`, the former global `codex-fast.json` state file, and the retired external
 `pi-openai-server-compaction` Git package checkout, as well as the former local
 subagent extension with its installed agents (`planner`, `reviewer`, `scout`,
-`worker`) and workflow prompts. When `pi-subagent` is selected, it links `~/.pi/agent/bin/subagent` to the
-`pi-subagent` package checkout so the `subagent` CLI is on Pi's bash `PATH`;
-the link resolves once Pi has installed the package. For each selected latest-tracking package (Pi Voice, `pi-subagent`, `pi-cliproxyapi-provider`, and `pi-emphasis`), the installer runs
+`worker`) and workflow prompts, and the retired external `pi-subagent` package checkout with its
+`~/.pi/agent/bin/subagent` link. Every install drops `git:github.com/badlogic/pi-subagent` from
+`settings.json.packages`. For each selected latest-tracking package (Pi Voice, `pi-cliproxyapi-provider`, and `pi-emphasis`), the installer runs
 `pi update --extension`, which installs it if missing and otherwise moves it to its newest
-release; a failed update only prints a warning. `pi-subagent` needs tmux
-and Node.js 22.19 or newer. Restart Pi or run:
+release; a failed update only prints a warning. Restart Pi or run:
 
 ```text
 /reload
@@ -100,8 +99,6 @@ Package dependencies declared in `settings.json` are installed by Pi on startup.
 /understand [requirement]
 /explore-understand [requirement]
 ```
-
-`/subagent` (from `pi-subagent`) selects an active subagent and attaches to its tmux session.
 
 `/understand` clarifies the requirement directly. `/explore-understand` explicitly begins with focused, read-only repository exploration. Both wait for confirmation before implementation.
 

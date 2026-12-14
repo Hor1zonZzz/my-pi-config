@@ -6,8 +6,6 @@ HERDR_SKILL_REPO="https://github.com/ogulcancelik/herdr.git"
 HERDR_SKILL_REF="master"
 HERDR_SKILL_CACHE_DIR="$ROOT_DIR/skills/herdr"
 HERDR_PI_REFERENCE_SKILL_DIR="$ROOT_DIR/extensions/herdr/skills/herdr-pi-reference"
-# Pi checks out git: packages from settings.json under <agent-dir>/git/<host>/<path>.
-SUBAGENT_CLI_TARGET="../git/github.com/badlogic/pi-subagent/subagent.ts"
 AGENT_DIR="${PI_CODING_AGENT_DIR:-${PI_AGENT_DIR:-$HOME/.pi/agent}}"
 
 if ! command -v node >/dev/null 2>&1; then
@@ -194,7 +192,7 @@ install_inline_chart_extension() {
 install_component() {
 	local id="$1"
 	case "$id" in
-		background-task|btw|codex-statusline|esc-clear|memory)
+		background-task|btw|codex-statusline|esc-clear|memory|subagents)
 			rm -rf "$AGENT_DIR/extensions/$id"
 			cp -R "$ROOT_DIR/extensions/$id" "$AGENT_DIR/extensions/$id"
 			;;
@@ -210,10 +208,6 @@ install_component() {
 			;;
 		notify|questionnaire|tps)
 			cp "$ROOT_DIR/extensions/$id.ts" "$AGENT_DIR/extensions/$id.ts"
-			;;
-		pi-subagent)
-			# The pi-subagent skill calls the `subagent` CLI; Pi puts <agent-dir>/bin on the bash PATH.
-			ln -sfn "$SUBAGENT_CLI_TARGET" "$AGENT_DIR/bin/subagent"
 			;;
 		pi-annotate|pi-voice|pi-cliproxyapi-provider|pi-emphasis)
 			# Managed via settings.json packages and update_selected_packages.
@@ -231,7 +225,7 @@ install_component() {
 remove_component() {
 	local id="$1"
 	case "$id" in
-		background-task|btw|codex-statusline|esc-clear|inline-chart|memory)
+		background-task|btw|codex-statusline|esc-clear|inline-chart|memory|subagents)
 			rm -rf "$AGENT_DIR/extensions/$id"
 			;;
 		herdr)
@@ -239,9 +233,6 @@ remove_component() {
 			;;
 		notify|questionnaire|tps)
 			rm -f "$AGENT_DIR/extensions/$id.ts"
-			;;
-		pi-subagent)
-			rm -f "$AGENT_DIR/bin/subagent"
 			;;
 		pi-annotate|pi-voice|pi-cliproxyapi-provider|pi-emphasis)
 			# Removed from settings.json packages by apply-settings.
@@ -269,6 +260,7 @@ for path in settings.json subagent-settings.json codex-fast.json extensions agen
 	backup_path "$path"
 done
 backup_path "git/github.com/algal/pi-openai-server-compaction"
+backup_path "git/github.com/badlogic/pi-subagent"
 backup_path "bin/subagent"
 
 mkdir -p "$AGENT_DIR/extensions" "$AGENT_DIR/prompts" "$AGENT_DIR/skills" "$AGENT_DIR/bin"
@@ -282,7 +274,9 @@ if [[ "$PLAN_MODE" == "sync" ]]; then
 		rm -f "$AGENT_DIR/prompts/$name.md"
 	done
 	rm -f "$AGENT_DIR/extensions/question.ts" "$AGENT_DIR/extensions/preset.ts" "$AGENT_DIR/extensions/tools.ts" "$AGENT_DIR/extensions/herdr-integration-check.ts" "$AGENT_DIR/prompts/explore-and-gather.md" "$AGENT_DIR/subagent-settings.json" "$AGENT_DIR/codex-fast.json"
-	rm -rf "$AGENT_DIR/extensions/mpl" "$AGENT_DIR/extensions/rex-chart" "$AGENT_DIR/extensions/skills-manager" "$AGENT_DIR/extensions/sidebar-tui" "$AGENT_DIR/extensions/pi-config-manager" "$AGENT_DIR/extensions/herdr-background-monitor" "$AGENT_DIR/extensions/subagent" "$AGENT_DIR/extensions/preset" "$AGENT_DIR/extensions/plan-mode" "$AGENT_DIR/extensions/code-mode" "$AGENT_DIR/extensions/hairline" "$AGENT_DIR/extensions/codex-fast-toggle" "$AGENT_DIR/extensions/codex-server-compaction" "$AGENT_DIR/extensions/codex-accounts" "$AGENT_DIR/skills/preset-settings" "$AGENT_DIR/git/github.com/algal/pi-openai-server-compaction"
+	rm -rf "$AGENT_DIR/extensions/mpl" "$AGENT_DIR/extensions/rex-chart" "$AGENT_DIR/extensions/skills-manager" "$AGENT_DIR/extensions/sidebar-tui" "$AGENT_DIR/extensions/pi-config-manager" "$AGENT_DIR/extensions/herdr-background-monitor" "$AGENT_DIR/extensions/subagent" "$AGENT_DIR/extensions/preset" "$AGENT_DIR/extensions/plan-mode" "$AGENT_DIR/extensions/code-mode" "$AGENT_DIR/extensions/hairline" "$AGENT_DIR/extensions/codex-fast-toggle" "$AGENT_DIR/extensions/codex-server-compaction" "$AGENT_DIR/extensions/codex-accounts" "$AGENT_DIR/skills/preset-settings" "$AGENT_DIR/git/github.com/algal/pi-openai-server-compaction" "$AGENT_DIR/git/github.com/badlogic/pi-subagent"
+	# The retired external pi-subagent package and its CLI link (extensions/subagents replaces it).
+	rm -f "$AGENT_DIR/bin/subagent"
 fi
 
 if [[ ${#REMOVE_ITEMS[@]} -gt 0 ]]; then

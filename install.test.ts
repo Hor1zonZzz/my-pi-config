@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,6 +80,12 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const mplDir = join(agent, "extensions", "mpl");
 	await mkdir(mplDir, { recursive: true });
 	await writeFile(join(mplDir, "old.ts"), "previous mpl");
+	// A machine that still has the retired external pi-subagent package and its CLI link.
+	const retiredCheckout = join(agent, "git", "github.com", "badlogic", "pi-subagent");
+	await mkdir(retiredCheckout, { recursive: true });
+	await writeFile(join(retiredCheckout, "subagent.ts"), "retired cli");
+	await mkdir(join(agent, "bin"), { recursive: true });
+	await symlink("../git/github.com/badlogic/pi-subagent/subagent.ts", join(agent, "bin", "subagent"));
 
 	const deviceId = "00000000-0000-4000-8000-000000000001";
 	await writeFile(
@@ -89,7 +95,10 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 			lastChangelogVersion: "0.99.1",
 			defaultProvider: "openai",
 			defaultModel: "gpt-6.1-sol",
-			packages: ["npm:my-custom-third-party-plugin"],
+			defaultTools: ["+codemode"],
+			codemode: { mode: "only" },
+			subagents: { legacy: true },
+			packages: ["npm:my-custom-third-party-plugin", "git:github.com/badlogic/pi-subagent"],
 		}),
 	);
 	// The installer must leave local credentials and the user's models.json untouched.
@@ -102,6 +111,7 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const extNames = await readdir(join(agent, "extensions"));
 	assert.ok(!extNames.includes("mpl"));
 	assert.ok(extNames.includes("inline-chart"));
+	assert.ok(extNames.includes("subagents"));
 	const [backup] = await readdir(join(agent, "backups"));
 	assert.equal(await readFile(join(agent, "backups", backup, "extensions", "mpl", "old.ts"), "utf8"), "previous mpl");
 
@@ -110,8 +120,17 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	assert.equal(installed.lastChangelogVersion, "0.99.1");
 	assert.equal(installed.defaultProvider, "openai");
 	assert.equal(installed.defaultModel, "gpt-6.1-sol");
+	// Local keys the repository does not set survive; a retired component's key does not.
+	assert.deepEqual(installed.defaultTools, ["+codemode"]);
+	assert.deepEqual(installed.codemode, { mode: "only" });
 	assert.equal(installed.subagents, undefined);
-	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
+	// The retired pi-subagent package is dropped from settings, and its checkout and link are backed up and removed.
+	assert.throws(() => lstatSync(join(agent, "bin", "subagent")));
+	assert.equal(existsSync(retiredCheckout), false);
+	assert.equal(
+		await readFile(join(agent, "backups", backup, "git", "github.com", "badlogic", "pi-subagent", "subagent.ts"), "utf8"),
+		"retired cli",
+	);
 	assert.match(output, /backups\/my-pi-config-/);
 	for (const path of secrets) assert.equal(await readFile(join(agent, path), "utf8"), `synthetic untouched ${path}`);
 
@@ -122,7 +141,6 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 		(await readFile(piLog, "utf8")).trim().split("\n"),
 		[
 			"npm:@earendil-works/pi-voice",
-			"git:github.com/badlogic/pi-subagent",
 			"npm:@router-for-me/pi-cliproxyapi-provider",
 			"git:github.com/johnlindquist/pi-emphasis",
 		].map((source) => `${agent} |update --extension ${source} --no-approve`),
@@ -130,9 +148,9 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const packages = installed.packages.map((entry: string | { source: string }) =>
 		typeof entry === "string" ? entry : entry.source,
 	);
+	assert.ok(!packages.includes("git:github.com/badlogic/pi-subagent"));
 	for (const source of [
 		"npm:@earendil-works/pi-voice",
-		"git:github.com/badlogic/pi-subagent",
 		"npm:@router-for-me/pi-cliproxyapi-provider",
 		"git:github.com/johnlindquist/pi-emphasis",
 		"npm:my-custom-third-party-plugin",
@@ -148,7 +166,8 @@ test("--only installs selected items only, skips unrelated bundles/updates, and 
 	runInstall(["--all"]);
 	assert.ok(existsSync(join(agent, "extensions", "herdr")));
 	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
-	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
+	assert.ok(existsSync(join(agent, "extensions", "subagents", "index.ts")));
+	assert.ok(existsSync(join(agent, "extensions", "subagents", "agents", "worker.md")));
 
 	// Reset logs, then sync to only btw + notify + understand
 	await rm(gitLog, { force: true });
@@ -159,7 +178,6 @@ test("--only installs selected items only, skips unrelated bundles/updates, and 
 	assert.deepEqual((await readdir(join(agent, "prompts"))).sort(), ["understand.md"]);
 	assert.equal(existsSync(join(agent, "skills", "herdr")), false);
 	assert.equal(existsSync(join(agent, "skills", "herdr-pi-reference")), false);
-	assert.throws(() => lstatSync(join(agent, "bin", "subagent")));
 	assert.equal(existsSync(gitLog), false, "herdr skill sync must not run when herdr is unselected");
 	assert.equal(existsSync(piLog), false, "pi update must not run when no latest packages are selected");
 
@@ -170,38 +188,35 @@ test("--only installs selected items only, skips unrelated bundles/updates, and 
 test("bundled components install and remove their coupled artifacts together", async (t) => {
 	const { agent, piLog, runInstall } = await createTestHarness(t);
 
-	// Install herdr + pi-subagent bundles only
-	runInstall(["--only", "herdr,pi-subagent"]);
+	// Install the herdr bundle and one latest-tracking package only
+	runInstall(["--only", "herdr,pi-emphasis"]);
 
 	assert.deepEqual(await readdir(join(agent, "extensions")), ["herdr"]);
 	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
 	assert.ok(existsSync(join(agent, "skills", "herdr-pi-reference", "SKILL.md")));
-	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
 
 	const settings = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
-	assert.deepEqual(settings.packages, ["npm:@ogulcancelik/pi-herdr", "git:github.com/badlogic/pi-subagent"]);
+	assert.deepEqual(settings.packages, ["npm:@ogulcancelik/pi-herdr", "git:github.com/johnlindquist/pi-emphasis"]);
 	assert.deepEqual((await readFile(piLog, "utf8")).trim().split("\n"), [
-		`${agent} |update --extension git:github.com/badlogic/pi-subagent --no-approve`,
+		`${agent} |update --extension git:github.com/johnlindquist/pi-emphasis --no-approve`,
 	]);
 
-	// Incrementally --add memory + prompts without disturbing herdr or pi-subagent
+	// Incrementally --add memory + prompts without disturbing herdr or pi-emphasis
 	await rm(piLog, { force: true });
 	runInstall(["--add", "memory,prompts"]);
 
 	assert.deepEqual((await readdir(join(agent, "extensions"))).sort(), ["herdr", "memory"]);
 	assert.deepEqual((await readdir(join(agent, "prompts"))).sort(), ["explore-understand.md", "understand.md"]);
 	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
-	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
 	assert.equal(existsSync(piLog), false);
 
-	// --remove herdr removes all coupled herdr pieces while keeping memory, prompts, and pi-subagent
+	// --remove herdr removes all coupled herdr pieces while keeping memory, prompts, and pi-emphasis
 	runInstall(["--remove", "herdr"]);
 	assert.deepEqual(await readdir(join(agent, "extensions")), ["memory"]);
 	assert.equal(existsSync(join(agent, "skills", "herdr")), false);
 	assert.equal(existsSync(join(agent, "skills", "herdr-pi-reference")), false);
 	const afterRemove = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
-	assert.deepEqual(afterRemove.packages, ["git:github.com/badlogic/pi-subagent"]);
-	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
+	assert.deepEqual(afterRemove.packages, ["git:github.com/johnlindquist/pi-emphasis"]);
 });
 
 test("--list and --help exit cleanly without modifying agent dir or creating backups", async (t) => {
@@ -210,7 +225,8 @@ test("--list and --help exit cleanly without modifying agent dir or creating bac
 	const listOut = runInstall(["--list"]);
 	assert.match(listOut, /herdr/);
 	assert.match(listOut, /\[套装\]/);
-	assert.match(listOut, /pi-subagent/);
+	assert.match(listOut, /subagents/);
+	assert.doesNotMatch(listOut, /pi-subagent/);
 
 	const helpOut = runInstall(["--help"]);
 	assert.match(helpOut, /--only/);
@@ -247,6 +263,24 @@ test("CLI parsing, plan resolution, settings merge, and display width unit check
 	);
 	assert.equal(merged.theme, "light");
 	assert.deepEqual(merged.packages, ["npm:custom-user-pkg", "npm:pi-annotate"]);
+
+	// Sync takes the repository's values for the keys it sets and keeps every other local key.
+	const synced = mergeSettings(
+		{ theme: "dark", defaultThinkingLevel: "medium", packages: [] },
+		{ theme: "light", defaultTools: ["+codemode"], codemode: { mode: "only" }, packages: [] },
+		{ mode: "sync", install: [], remove: [] },
+	);
+	assert.equal(synced.theme, "dark");
+	assert.deepEqual(synced.defaultTools, ["+codemode"]);
+	assert.deepEqual(synced.codemode, { mode: "only" });
+
+	// A retired package never survives a merge, even in add mode.
+	const withRetired = mergeSettings(
+		{ packages: [] },
+		{ packages: ["git:github.com/badlogic/pi-subagent", "npm:custom-user-pkg"] },
+		{ mode: "add", install: [], remove: [] },
+	);
+	assert.deepEqual(withRetired.packages, ["npm:custom-user-pkg"]);
 
 	assert.equal(displayWidth("ab中文"), 6);
 	assert.equal(displayWidth("\x1b[32m✓\x1b[0m 中文"), 6);

@@ -82,6 +82,13 @@ export const COMPONENTS = [
 		summary: "交互式多问题工具",
 	},
 	{
+		id: "subagents",
+		group: "extensions",
+		extPath: "subagents",
+		kind: "dir",
+		summary: "explore / worker / reviewer 子代理（subagent 工具）",
+	},
+	{
 		id: "tps",
 		group: "extensions",
 		extPath: "tps.ts",
@@ -101,16 +108,6 @@ export const COMPONENTS = [
 		package: "npm:@earendil-works/pi-voice",
 		updateLatest: true,
 		summary: "本地语音转文字（自动更新）",
-	},
-	{
-		id: "pi-subagent",
-		group: "packages",
-		package: "git:github.com/badlogic/pi-subagent",
-		updateLatest: true,
-		bundle: true,
-		subagentBin: true,
-		summary: "tmux 子代理（包 + bin/subagent 软链，自动更新）",
-		details: "套装包含: git:github.com/badlogic/pi-subagent + bin/subagent CLI 软链",
 	},
 	{
 		id: "pi-cliproxyapi-provider",
@@ -150,6 +147,10 @@ export const MANAGED_PACKAGE_SOURCES = new Set(
 export const LATEST_PACKAGE_SOURCES = COMPONENTS.filter((c) => c.updateLatest).map(
 	(c) => c.package,
 );
+// Settings keys of retired components; every install drops them.
+export const RETIRED_SETTINGS_KEYS = ["subagents"];
+// Packages this repository used to install; every install drops them from settings.json.
+export const RETIRED_PACKAGE_SOURCES = new Set(["git:github.com/badlogic/pi-subagent"]);
 
 function getPackageSource(entry) {
 	if (typeof entry === "string") return entry;
@@ -197,9 +198,6 @@ export function detectInstalled(agentDir) {
 			found = true;
 		}
 		if (comp.promptFile && pathExistsOrSymlink(join(agentDir, "prompts", comp.promptFile))) {
-			found = true;
-		}
-		if (comp.subagentBin && pathExistsOrSymlink(join(agentDir, "bin", "subagent"))) {
 			found = true;
 		}
 		if (
@@ -419,22 +417,14 @@ export function resolveNonInteractivePlan(parsed, { isTTY, installedIds }) {
 
 export function mergeSettings(sourceSettings, currentSettings, plan) {
 	const mode = plan.mode || "sync";
-	const nextSettings = structuredClone(sourceSettings);
+	const current = currentSettings && typeof currentSettings === "object" ? currentSettings : {};
+	// Start from the local settings so every key this repository does not set survives:
+	// Pi's runtime state (lastChangelogVersion, the ChatGPT login's deviceId), the local
+	// default model, and the user's own choices such as defaultTools or codemode.
+	const nextSettings = { ...structuredClone(current), ...structuredClone(sourceSettings) };
+	for (const key of RETIRED_SETTINGS_KEYS) delete nextSettings[key];
 
 	if (currentSettings && typeof currentSettings === "object") {
-		if (typeof currentSettings.lastChangelogVersion === "string") {
-			nextSettings.lastChangelogVersion = currentSettings.lastChangelogVersion;
-		}
-		// Pi's ChatGPT login uses a stable installation identity; never track it here.
-		if (typeof currentSettings.deviceId === "string") {
-			nextSettings.deviceId = currentSettings.deviceId;
-		}
-		// The default model is the user's local choice; this repository does not set one.
-		for (const key of ["defaultProvider", "defaultModel"]) {
-			if (nextSettings[key] === undefined && typeof currentSettings[key] === "string") {
-				nextSettings[key] = currentSettings[key];
-			}
-		}
 		if (mode === "add" || mode === "remove") {
 			for (const key of ["defaultThinkingLevel", "theme"]) {
 				if (typeof currentSettings[key] === "string") {
@@ -444,9 +434,9 @@ export function mergeSettings(sourceSettings, currentSettings, plan) {
 		}
 	}
 
-	const currentPackages = Array.isArray(currentSettings?.packages)
-		? currentSettings.packages
-		: [];
+	const currentPackages = (Array.isArray(currentSettings?.packages) ? currentSettings.packages : []).filter(
+		(entry) => !RETIRED_PACKAGE_SOURCES.has(getPackageSource(entry)),
+	);
 	const installPkgSources = plan.install
 		.map((id) => COMPONENT_MAP.get(id)?.package)
 		.filter(Boolean);
@@ -529,7 +519,7 @@ export function formatHelp() {
 示例:
   ./install.sh                                   # 交互式空格多选
   ./install.sh --only memory,btw,esc-clear       # 仅安装这 3 个扩展（同步模式）
-  ./install.sh --add inline-chart,pi-subagent    # 增量追加套装，不动其他已装插件
+  ./install.sh --add inline-chart,subagents      # 增量追加，不动其他已装插件
   ./install.sh --all --exclude herdr,pi-voice    # 全装但排除 herdr 和 pi-voice
   ./install.sh --remove pi-emphasis              # 仅移除 pi-emphasis
 `;

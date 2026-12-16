@@ -82,6 +82,13 @@ export const COMPONENTS = [
 		summary: "交互式多问题工具",
 	},
 	{
+		id: "schedule-task",
+		group: "extensions",
+		extPath: "schedule-task",
+		kind: "dir",
+		summary: "会话内定时巡检与提醒（/loop、/cron、鼠标点击面板）",
+	},
+	{
 		id: "subagents",
 		group: "extensions",
 		extPath: "subagents",

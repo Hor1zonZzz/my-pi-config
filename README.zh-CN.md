@@ -24,6 +24,7 @@
 - `herdr/` — 统一持有本地 Herdr 集成检查器、异步 `herdr_agent prompt` 监控器和 `herdr-pi-reference` 技能源码；它让显式 `wait: false` 调用保持非阻塞，并注入会话级完成 follow-up
 - `background-task/` — 为每个 session 提供位于 `~/.pi/agent/scratchpad/<session-id>/` 的 scratchpad 目录，并新增 `background_task`、`wait_background` 与 `monitor` 工具：长耗时 shell 命令在后台运行、不阻塞主循环，结束时以 steer 消息把退出码和日志末尾送回会话；在 TUI 与 RPC 会话中还会接管 `bash`，默认在前台等待完成，但一旦有新的用户插话消息（steer）到达就立刻原地转入后台运行（不杀进程），处理完插话后模型还可通过 `wait_background` 重新挂起等待（同样随时可被下一次插话秒断，默认每 4m30s 汇报一次进度以保 prompt cache），也可通过 `PI_BASH_BACKGROUND_AFTER_MS` 额外开启超时自动转后台；`/bg` 和底栏 `bg`/`mon` 入口可列出、查看输出或停止任务（[详细说明](extensions/background-task/README.md)）
 - `memory/` — 按项目管理记忆。会话开始时冻结精简索引，`memory` 工具读写 `/memories` 下的笔记，也能按关键词搜索本项目的历史会话。独立运行的 Dream 直接保留偏好、纠正、决定和安全边界，普通经验需两个不同会话印证。`/memory` 管理开关、笔记、Dream 和调用历史（[详细说明](extensions/memory/README.md)）。
+- `schedule-task/` — 对齐 Claude Code `/loop` 与 `CronCreate`/`CronList`/`CronDelete` 的会话内定时巡检与一次性提醒：提供 `cron_create`、`cron_list`、`cron_delete`、`/loop <间隔> <提示词>` 与 `/cron`，支持输入框下方可点击单行状态条和鼠标点击/滚轮/键盘操作浮层面板（[详细说明](extensions/schedule-task/README.md)）
 - `codex-statusline/` — 在 Codex TUI 中自动显示当前账号与周额度剩余比例；`openai` ChatGPT 登录时显示其账号、邮箱相同的 Codex 登录的周额度以及额度用尽状态；同一 agent 目录内的 session 共享五分钟账号/用户额度缓存（[详细说明](extensions/codex-statusline/README.zh-CN.md)）
 - `subagents/` — 基于 [`pi-subagent`](https://github.com/badlogic/pi-subagent) 的 `subagent` 工具（每次运行都是独立 tmux 会话里的一个 Pi）：`explore`（DeepSeek Flash）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon），可前台等待，也可后台运行并在完成时发消息唤醒会话；运行中可以 steer，结束后的记录保存为 Pi 会话，运行状态会上报给 pi-board；`/subagents` 可修改每个 agent 的模型和思考等级，对所有会话生效。Claude Code 的 `pi-explore` 也走同一层（[详情](extensions/subagents/README.md)）
 
@@ -46,7 +47,7 @@ cd my-pi-config
 - **打包套装（`[套装]`）**：
   - `herdr` — `extensions/herdr/` + `npm:@ogulcancelik/pi-herdr` 包 + `skills/herdr` 与 `skills/herdr-pi-reference`
   - `inline-chart` — `extensions/inline-chart/` + Rust `inline-chart-engine` 渲染引擎
-- **独立可选组件**：其余本地扩展（`background-task`、`btw`、`codex-statusline`、`esc-clear`、`memory`、`notify`、`questionnaire`、`tps`）、外部包（`pi-annotate`、`pi-voice`、`pi-cliproxyapi-provider`、`pi-emphasis`）和提示词模板（`understand`、`explore-understand`）均可单独勾选。
+- **独立可选组件**：其余本地扩展（`background-task`、`btw`、`codex-statusline`、`esc-clear`、`memory`、`notify`、`questionnaire`、`schedule-task`、`tps`）、外部包（`pi-annotate`、`pi-voice`、`pi-cliproxyapi-provider`、`pi-emphasis`）和提示词模板（`understand`、`explore-understand`）均可单独勾选。
 - **快捷键**：`↑`/`↓` 或 `j`/`k` 移动，`Space` 勾选/取消，`a` 全选/清空，`i` 载入当前已安装项，`Enter` 确认（若将移除已安装项会先显示预览并二次确认），`q`/`Esc` 退出。
 
 同时支持命令行参数（非 TTY 环境不带参数时默认等同 `--all`）：

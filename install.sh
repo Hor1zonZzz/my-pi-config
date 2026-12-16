@@ -194,7 +194,7 @@ install_inline_chart_extension() {
 install_component() {
 	local id="$1"
 	case "$id" in
-		background-task|btw|codex-statusline|esc-clear|memory)
+		background-task|btw|codex-statusline|esc-clear|memory|schedule-task)
 			rm -rf "$AGENT_DIR/extensions/$id"
 			cp -R "$ROOT_DIR/extensions/$id" "$AGENT_DIR/extensions/$id"
 			;;
@@ -233,7 +233,7 @@ install_component() {
 remove_component() {
 	local id="$1"
 	case "$id" in
-		background-task|btw|codex-statusline|esc-clear|inline-chart|memory)
+		background-task|btw|codex-statusline|esc-clear|inline-chart|memory|schedule-task)
 			rm -rf "$AGENT_DIR/extensions/$id"
 			;;
 		subagents)

@@ -1,16 +1,25 @@
 /**
- * Static TUI renderers for schedule-task tools and custom firing messages.
- * All transcript rows stay static (no live countdown timers in chat scrollback)
- * so Pi's differential renderer never has to clear scrollback.
+ * Static TUI renderers for schedule-task tools and custom firing messages, in Pi's own idiom: tool rows lead with
+ * the bold tool title and accent arguments, results with a success mark and muted details, and the firing message
+ * uses Pi's custom-message box (customMessageBg, bold customMessageLabel, customMessageText body).
+ * Transcript rows stay static (no live countdowns in chat scrollback) so Pi never has to clear scrollback.
  */
 
 import type { MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { firstLinePreview, formatCountdown, formatLocalDateTime, formatShortLocalTime } from "./cron.ts";
+import { describeSchedule, firstLinePreview, formatCountdown, formatLocalDateTime, formatShortLocalTime } from "./cron.ts";
 import type { ScheduledTask } from "./scheduler.ts";
 
+/** Beyond this, a row shows the clock time of the next run instead of a countdown. */
+const COUNTDOWN_LIMIT_MS = 6 * 60 * 60 * 1000;
+/** Narrower than this, task rows drop their cadence column. */
+const CADENCE_MIN_WIDTH = 56;
+
 class ClippedLines implements Component {
-	constructor(private readonly build: (width: number) => string[]) {}
+	private readonly build: (width: number) => string[];
+	constructor(build: (width: number) => string[]) {
+		this.build = build;
+	}
 	render(width: number): string[] {
 		const w = Math.max(1, width);
 		return this.build(w).map((line) => truncateToWidth(line, w));
@@ -18,9 +27,67 @@ class ClippedLines implements Component {
 	invalidate(): void {}
 }
 
-function spread(left: string, right: string, width: number): string {
+/** `left` and `right` on one line, `right` flush with the edge when both fit. */
+export function spread(left: string, right: string, width: number): string {
 	const gap = width - visibleWidth(left) - visibleWidth(right);
-	return gap >= 2 ? `${left}${" ".repeat(gap)}${right}` : left;
+	return gap >= 1 ? `${left}${" ".repeat(gap)}${right}` : truncateToWidth(left, width);
+}
+
+/** When a task runs next: "queued", "in 4m12s", or its clock time once it is hours away. */
+export function whenLabel(task: ScheduledTask, pending: boolean, now: number): { text: string; tone: "warning" | "muted" | "dim" } {
+	if (pending) return { text: "queued", tone: "warning" };
+	if (!Number.isFinite(task.nextRunAt)) return { text: "pending", tone: "dim" };
+	const delta = task.nextRunAt - now;
+	if (delta >= COUNTDOWN_LIMIT_MS) return { text: formatShortLocalTime(task.nextRunAt, now), tone: "muted" };
+	return { text: `in ${formatCountdown(delta)}`, tone: "muted" };
+}
+
+export interface TaskRowColumns {
+	/** Width of the prompt column: the longest prompt, or what is left of the row. */
+	readonly prompt: number;
+	/** Width of the cadence column, or 0 to leave it out. */
+	readonly cadence: number;
+	readonly when: number;
+}
+
+/** Gap between columns. */
+const GAP = 3;
+
+/**
+ * Column widths shared by every row of one list. The cadence and time columns follow the longest prompt rather
+ * than the right edge, so they stay next to the text they describe in a wide terminal.
+ */
+export function taskRowColumns(
+	tasks: readonly ScheduledTask[],
+	pending: (id: string) => boolean,
+	now: number,
+	width: number,
+	indent = 2,
+): TaskRowColumns {
+	const cadence = width >= CADENCE_MIN_WIDTH ? Math.min(16, Math.max(0, ...tasks.map((t) => visibleWidth(describeSchedule(t))))) : 0;
+	const when = Math.min(14, Math.max(0, ...tasks.map((t) => visibleWidth(whenLabel(t, pending(t.id), now).text))));
+	const room = width - indent - (cadence > 0 ? cadence + GAP : 0) - when - GAP - 1;
+	const longest = Math.max(8, ...tasks.map((t) => visibleWidth(firstLinePreview(t.prompt, 500))));
+	return { prompt: Math.max(8, Math.min(longest, room)), cadence, when };
+}
+
+/**
+ * One task as a list row: `prefix` (cursor or indent), the prompt, then the cadence and the next run right-aligned.
+ * `selected` paints the prompt in the accent colour, as Pi's selectors do.
+ */
+export function taskRow(
+	theme: Theme,
+	task: ScheduledTask,
+	options: { prefix: string; selected: boolean; pending: boolean; now: number; width: number; columns: TaskRowColumns },
+): string {
+	const { prefix, selected, pending, now, width, columns } = options;
+	const when = whenLabel(task, pending, now);
+	const whenText = theme.fg(when.tone, when.text.padStart(columns.when));
+	const cadenceText = columns.cadence > 0 ? `${theme.fg("muted", describeSchedule(task).padEnd(columns.cadence).slice(0, columns.cadence))}${" ".repeat(GAP)}` : "";
+	const preview = firstLinePreview(task.prompt, columns.prompt);
+	const prompt = selected ? theme.fg("accent", preview) : theme.fg("text", preview);
+	const pad = " ".repeat(Math.max(0, columns.prompt - visibleWidth(preview)) + GAP);
+	return truncateToWidth(`${prefix}${prompt}${pad}${cadenceText}${whenText}`, width);
 }
 
 export interface CronCreateDetails {
@@ -54,23 +121,32 @@ export interface ScheduledMessageDetails {
 	readonly firedAt: number;
 }
 
+function toolTitle(theme: Theme, name: string): string {
+	return theme.fg("toolTitle", theme.bold(name));
+}
+
+function errorText(result: { content: { type: string; text?: string }[] }, theme: Theme, tone: "error" | "warning" = "error"): Text {
+	const text = result.content.find((c) => c.type === "text")?.text ?? "";
+	return new Text(theme.fg(tone, text), 0, 0);
+}
+
 export function renderCronCreateCall(
 	args: { cron?: string; delay?: string; prompt?: string; recurring?: boolean },
 	theme: Theme,
-): Text {
-	const spec = args.cron
-		? `cron="${args.cron}"`
+): Component {
+	const cadence = args.cron
+		? args.recurring === false
+			? `once at ${args.cron}`
+			: describeSchedule({ cron: args.cron })
 		: args.delay
-			? `delay="${args.delay}"`
+			? `once in ${args.delay}`
 			: "";
-	const mode = args.recurring === false || args.delay ? "once" : "recurring";
-	const preview = args.prompt ? ` "${firstLinePreview(args.prompt, 64)}"` : "";
-	const line =
-		theme.fg("toolTitle", theme.bold("cron_create ")) +
-		theme.fg("accent", spec) +
-		theme.fg("muted", ` (${mode})`) +
-		theme.fg("dim", preview);
-	return new Text(line, 0, 0);
+	return new ClippedLines((width) => {
+		const head = `${toolTitle(theme, "cron_create")} ${theme.fg("accent", cadence)}`;
+		const budget = width - visibleWidth(head) - 3;
+		const prompt = args.prompt && budget >= 8 ? theme.fg("muted", ` · ${firstLinePreview(args.prompt, budget)}`) : "";
+		return [head + prompt];
+	});
 }
 
 export function renderCronCreateResult(
@@ -79,39 +155,23 @@ export function renderCronCreateResult(
 	theme: Theme,
 ): Component {
 	const details = result.details as CronCreateDetails | undefined;
-	if (!details?.task) {
-		const text = result.content.find((c) => c.type === "text")?.text ?? "";
-		return new Text(theme.fg("error", text), 0, 0);
-	}
+	if (!details?.task) return errorText(result, theme);
 	const task = details.task;
-	const spec = task.cron
-		? task.cacheAligned5m
-			? `${task.cron} (4m45s)`
-			: task.cron
-		: `delay ${task.delaySpec ?? "once"}`;
-	const kind = task.recurring ? "recurring" : "one-shot";
-	const nextStr = formatShortLocalTime(task.nextRunAt, task.createdAt);
-
-	return new ClippedLines((width) => {
-		const left =
-			theme.fg("success", "✓ ") +
-			theme.fg("accent", `#${task.id}`) +
-			theme.fg("muted", ` · ${spec} · ${kind}`);
-		const right = theme.fg("dim", `next ${nextStr}`);
-		const lines = [spread(left, right, width)];
-		lines.push(`  ${theme.fg("muted", firstLinePreview(task.prompt, Math.max(20, width - 4)))}`);
+	return new ClippedLines(() => {
+		const next = formatShortLocalTime(task.nextRunAt, task.createdAt);
+		const bits = [describeSchedule(task), `next ${next}`, task.recurring ? `expires ${formatShortLocalTime(task.expiresAt, task.createdAt)}` : "removed after it runs"];
+		const lines = [`${theme.fg("success", "✓ Scheduled")}${theme.fg("muted", ` · ${bits.join(" · ")}`)}${theme.fg("dim", ` · #${task.id}`)}`];
 		if (expanded) {
-			lines.push(`  ${theme.fg("dim", `next run: ${formatLocalDateTime(task.nextRunAt)}`)}`);
-			if (task.recurring) {
-				lines.push(`  ${theme.fg("dim", `expires:  ${formatLocalDateTime(task.expiresAt)}`)}`);
-			}
+			lines.push(theme.fg("dim", `  ${task.cron ?? `delay ${task.delaySpec ?? ""}`}${task.cacheAligned5m ? " · runs 4m45s after the last model request to keep the prompt cache warm" : ""}`));
+			lines.push(theme.fg("dim", `  next run ${formatLocalDateTime(task.nextRunAt)}`));
+			for (const line of task.prompt.split("\n")) lines.push(`  ${theme.fg("muted", line)}`);
 		}
 		return lines;
 	});
 }
 
 export function renderCronListCall(_args: Record<string, unknown>, theme: Theme): Text {
-	return new Text(theme.fg("toolTitle", theme.bold("cron_list")), 0, 0);
+	return new Text(toolTitle(theme, "cron_list"), 0, 0);
 }
 
 export function renderCronListResult(
@@ -120,54 +180,26 @@ export function renderCronListResult(
 	theme: Theme,
 ): Component {
 	const details = result.details as CronListDetails | undefined;
-	if (!details?.tasks) {
-		const text = result.content.find((c) => c.type === "text")?.text ?? "";
-		return new Text(text, 0, 0);
-	}
+	if (!details?.tasks) return errorText(result, theme, "warning");
 	const tasks = details.tasks;
 	const nowMs = details.nowMs ?? Date.now();
 	const pending = new Set(details.pendingIds ?? []);
-
-	if (tasks.length === 0) {
-		return new Text(theme.fg("dim", "No scheduled tasks in this session."), 0, 0);
-	}
+	if (tasks.length === 0) return new Text(theme.fg("muted", "No scheduled tasks"), 0, 0);
 
 	return new ClippedLines((width) => {
-		const lines = [
-			spread(
-				theme.fg("muted", `${tasks.length} scheduled task${tasks.length === 1 ? "" : "s"}`),
-				details.nowLocal ? theme.fg("dim", details.nowLocal) : "",
-				width,
-			),
-		];
 		const visible = expanded ? tasks : tasks.slice(0, 6);
+		const columns = taskRowColumns(visible, (id) => pending.has(id), nowMs, width);
+		const lines = [theme.fg("muted", `${tasks.length} scheduled`)];
 		for (const t of visible) {
-			const spec = t.cron ?? `once(${t.delaySpec ?? "delay"})`;
-			const nextLabel = pending.has(t.id)
-				? theme.fg("warning", "queued")
-				: Number.isFinite(t.nextRunAt)
-					? theme.fg("dim", `in ${formatCountdown(t.nextRunAt - nowMs)}`)
-					: theme.fg("dim", "pending");
-			const head =
-				`  ${theme.fg("accent", `#${t.id}`)} ` +
-				`${theme.fg("muted", spec)} ` +
-				`${nextLabel} ` +
-				theme.fg("text", firstLinePreview(t.prompt, Math.max(16, width - 36)));
-			lines.push(head);
+			lines.push(taskRow(theme, t, { prefix: "  ", selected: false, pending: pending.has(t.id), now: nowMs, width, columns }));
 		}
-		if (!expanded && tasks.length > visible.length) {
-			lines.push(theme.fg("dim", `  … ${tasks.length - visible.length} more`));
-		}
+		if (!expanded && tasks.length > visible.length) lines.push(theme.fg("dim", `  … ${tasks.length - visible.length} more`));
 		return lines;
 	});
 }
 
 export function renderCronDeleteCall(args: { id?: string }, theme: Theme): Text {
-	return new Text(
-		theme.fg("toolTitle", theme.bold("cron_delete ")) + theme.fg("accent", args.id ? `#${args.id}` : ""),
-		0,
-		0,
-	);
+	return new Text(`${toolTitle(theme, "cron_delete")} ${theme.fg("accent", args.id ? `#${args.id}` : "")}`, 0, 0);
 }
 
 export function renderCronDeleteResult(
@@ -176,53 +208,37 @@ export function renderCronDeleteResult(
 	theme: Theme,
 ): Component {
 	const details = result.details as CronDeleteDetails | undefined;
-	if (details?.deleted) {
-		const t = details.deleted;
-		return new Text(
-			theme.fg("success", "✓ Cancelled ") +
-				theme.fg("accent", `#${t.id}`) +
-				theme.fg("muted", ` · ${firstLinePreview(t.prompt, 80)}`),
-			0,
-			0,
-		);
-	}
-	const text = result.content.find((c) => c.type === "text")?.text ?? "";
-	return new Text(theme.fg("warning", text), 0, 0);
+	if (!details?.deleted) return errorText(result, theme, "warning");
+	const t = details.deleted;
+	return new ClippedLines((width) => [
+		`${theme.fg("success", "✓ Cancelled")}${theme.fg("muted", ` · ${firstLinePreview(t.prompt, Math.max(8, width - 14))}`)}`,
+	]);
 }
 
 export const scheduledTaskMessageRenderer: MessageRenderer = (message, options, theme) => {
 	const details = message.details as ScheduledMessageDetails | undefined;
-	const box = new Box(1, 0, (text) => theme.bg("customMessageBg", text));
+	const box = new Box(options.outputPad ?? 1, 1, (text) => theme.bg("customMessageBg", text));
+	const label = (text: string) => theme.fg("customMessageLabel", theme.bold(text));
 
 	if (!details) {
 		const content = typeof message.content === "string" ? message.content : "";
-		box.addChild(new Text(theme.fg("accent", "[schedule-task] ") + content, 0, 0));
+		box.addChild(new Text(`${label("◷ Scheduled task")}\n${theme.fg("customMessageText", content)}`, 0, 0));
 		return box;
 	}
 
-	const spec = details.cron
-		? details.cacheAligned5m
-			? `${details.cron} · 4m45s`
-			: details.cron
-		: `one-shot`;
-	const tag = details.trigger === "manual" ? "manual run" : details.finalFire ? "final fire" : `run #${details.runCount}`;
-	const timeStr = formatShortLocalTime(details.firedAt, details.firedAt);
+	const tag = details.trigger === "manual" ? "run now" : details.finalFire ? "last run" : details.recurring ? `run ${details.runCount}` : "reminder";
+	const cadence = describeSchedule(details);
+	const time = formatShortLocalTime(details.firedAt, details.firedAt);
 
 	box.addChild(
 		new ClippedLines((width) => {
-			const left =
-				theme.fg("accent", "◷ ") +
-				theme.bold(`#${details.id}`) +
-				theme.fg("muted", `  ${spec}  ·  ${tag}`);
-			const right = theme.fg("dim", timeStr);
-			const lines = [spread(left, right, width)];
+			const lines = [spread(`${label("◷ Scheduled task")}${theme.fg("muted", ` · ${cadence} · ${tag}`)}`, theme.fg("dim", time), width)];
 			if (options.expanded) {
 				const raw = typeof message.content === "string" ? message.content : details.prompt;
-				for (const line of raw.split("\n")) {
-					lines.push(`  ${theme.fg("text", line)}`);
-				}
+				for (const line of raw.split("\n")) lines.push(theme.fg("customMessageText", line));
+				lines.push(theme.fg("dim", `#${details.id}${details.cron ? ` · ${details.cron}` : ""} · ${formatLocalDateTime(details.firedAt)}`));
 			} else {
-				lines.push(`  ${theme.fg("text", firstLinePreview(details.prompt, Math.max(20, width - 4)))}`);
+				lines.push(theme.fg("customMessageText", firstLinePreview(details.prompt, Math.max(20, width))));
 			}
 			return lines;
 		}),

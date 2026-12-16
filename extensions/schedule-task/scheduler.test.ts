@@ -96,7 +96,7 @@ test("busy coalescing prevents missed-interval catch-up storms and deletes one-s
 	assert.ok(msg.includes("poll ci") || msg.includes("push branch"));
 });
 
-test("*/5 * * * * uses 4m45s settlement-anchored cadence and suppresses CacheWarmer nearby", () => {
+test("*/5 * * * * uses a 4m45s cadence anchored to the last provider request and suppresses CacheWarmer nearby", () => {
 	const clock = makeClock(new Date(2026, 5, 10, 14, 0, 0, 0).getTime());
 	const mgr = new ScheduleManager({ now: clock.now, idGen: seqIds() });
 	mgr.reset("sess-1");
@@ -119,11 +119,41 @@ test("*/5 * * * * uses 4m45s settlement-anchored cadence and suppresses CacheWar
 	const { deliveries } = mgr.drainPendingForDelivery();
 	assert.equal(deliveries.length, 1);
 
-	// Suppose the turn takes 25s to complete and settles at 5m10s
-	clock.advance(25_000);
+	// The turn's last provider request starts at 4m55s and the turn settles 60s later
+	clock.advance(10_000);
+	const lastRequestAt = clock.now();
+	clock.advance(60_000);
 	const settledAt = clock.now();
-	mgr.onTurnSettled(settledAt);
-	assert.equal(mgr.get(task.id)!.nextRunAt, settledAt + FIVE_MIN_CACHE_MS);
+	mgr.onTurnSettled(settledAt, lastRequestAt);
+	assert.equal(mgr.get(task.id)!.nextRunAt, lastRequestAt + FIVE_MIN_CACHE_MS);
+
+	// Pi's CacheWarmer decides at 4m30s after that request: a settlement anchor would leave 75s (no suppression)
+	clock.set(lastRequestAt + 270_000);
+	assert.equal(mgr.shouldSuppressCacheWarming(), true);
+});
+
+test("*/5 re-anchoring falls back to settlement and never schedules into the past", () => {
+	const clock = makeClock(new Date(2026, 5, 10, 14, 0, 0, 0).getTime());
+	const mgr = new ScheduleManager({ now: clock.now, idGen: seqIds() });
+	mgr.reset("sess-1");
+	const { task } = mgr.create({ cron: "*/5 * * * *", prompt: "check deploy" });
+
+	// No provider request observed (e.g. aborted before sending): anchor at settlement
+	clock.advance(FIVE_MIN_CACHE_MS);
+	mgr.tick();
+	mgr.drainPendingForDelivery();
+	clock.advance(5_000);
+	mgr.onTurnSettled(clock.now(), undefined);
+	assert.equal(mgr.get(task.id)!.nextRunAt, clock.now() + FIVE_MIN_CACHE_MS);
+
+	// Last request started more than 4m45s before settlement: due now rather than in the past
+	clock.advance(FIVE_MIN_CACHE_MS);
+	mgr.tick();
+	mgr.drainPendingForDelivery();
+	const requestAt = clock.now();
+	clock.advance(FIVE_MIN_CACHE_MS + 30_000);
+	mgr.onTurnSettled(clock.now(), requestAt);
+	assert.equal(mgr.get(task.id)!.nextRunAt, clock.now());
 });
 
 test("recurring task fires one final time at 30-day expiry then auto-deletes", () => {

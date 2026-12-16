@@ -1,14 +1,17 @@
 /**
- * Interactive Pi TUI components for schedule-task:
- * 1. ScheduleWidgetBar — 1-line clickable widget placed below the editor via ctx.ui.setWidget()
- *    (avoids colliding with background-task's ctx.ui.setFooter()).
- * 2. SchedulePanelOverlay — floating /cron modal supporting both mouse (click row, click [Run]/[Del]/[Close],
- *    wheel scroll) and full keyboard navigation (↑/↓, r/Enter, x/d, Esc/q) for both fullscreen and regular modes.
+ * Interactive Pi TUI components for schedule-task, drawn the way Pi's own selectors are (see /model):
+ * 1. ScheduleWidgetBar — one quiet line below the editor (ctx.ui.setWidget, so it does not collide with
+ *    background-task's ctx.ui.setFooter); a click opens /cron.
+ * 2. SchedulePanel — the /cron manager. It takes the editor's place like Pi's selectors: border rules above and
+ *    below, an accent → cursor, muted secondary text, and a dim key-hint line. Keyboard (↑/↓ or j/k, Enter,
+ *    X/d/Delete twice, Esc or q) works everywhere; in fullscreen mode rows and the key hints are also clickable,
+ *    a double click runs a task, and the wheel moves the selection.
  */
 
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
+	isKeyRelease,
 	matchesKey,
 	type TUI,
 	type TuiMouseEvent,
@@ -16,17 +19,38 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { firstLinePreview, formatCountdown, formatShortLocalTime } from "./cron.ts";
+import { firstLinePreview, formatShortLocalTime } from "./cron.ts";
 import {
 	computeListWindow,
 	hitTestRegions,
+	isCompactPanel,
+	maxVisibleTasksForRows,
 	moveSelection,
 	type OverlayHitAction,
 	type OverlayHitRegion,
+	resolveClickAction,
+	resolveSelection,
 } from "./hit-test.ts";
+import { spread, taskRow, taskRowColumns, whenLabel } from "./render.ts";
 import type { ScheduledTask } from "./scheduler.ts";
 
 const TICK_MS = 1000;
+const KEY_NAMES: Record<string, string> = { escape: "Esc", enter: "Enter", return: "Enter", up: "↑", down: "↓", delete: "Del" };
+
+/** The first key bound to `id`, formatted like Pi's hints ("Enter", "Esc"), or `fallback`. */
+function keyLabel(keybindings: KeybindingsManager, id: string, fallback: string): string {
+	let key = fallback;
+	try {
+		const keys = (keybindings as unknown as { getKeys?: (id: string) => string[] }).getKeys?.(id);
+		if (keys?.[0]) key = keys[0];
+	} catch {
+		// Fall back to the default key.
+	}
+	return key
+		.split("+")
+		.map((part) => KEY_NAMES[part] ?? part.charAt(0).toUpperCase() + part.slice(1))
+		.join("+");
+}
 
 export interface ScheduleWidgetSource {
 	list(): ScheduledTask[];
@@ -36,21 +60,23 @@ export interface ScheduleWidgetSource {
 }
 
 /**
- * 1-line clickable bar below the editor. Mounted only while >= 1 scheduled task exists.
- * Never steals keyboard focus so typing in the editor is completely unaffected.
+ * One line below the editor while at least one task exists: the next task and when it runs, and how many are
+ * scheduled. Never takes keyboard focus; a click opens /cron.
  */
 export class ScheduleWidgetBar implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly source: ScheduleWidgetSource;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private lastSignature = "";
 	private pressed = false;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
 
-	constructor(
-		private readonly tui: TUI,
-		private readonly theme: Theme,
-		private readonly source: ScheduleWidgetSource,
-	) {
+	constructor(tui: TUI, theme: Theme, source: ScheduleWidgetSource) {
+		this.tui = tui;
+		this.theme = theme;
+		this.source = source;
 		this.timer = setInterval(() => {
 			const sig = this.computeSignature(Date.now());
 			if (sig !== this.lastSignature) {
@@ -65,10 +91,7 @@ export class ScheduleWidgetBar implements Component {
 		const tasks = this.source.list();
 		if (tasks.length === 0) return "empty";
 		const next = tasks[0];
-		const countdown = this.source.isPending(next.id)
-			? "queued"
-			: formatCountdown(next.nextRunAt - now);
-		return `${tasks.length}:${this.source.pendingCount()}:${next.id}:${countdown}:${this.pressed}`;
+		return `${tasks.length}:${this.source.pendingCount()}:${next.id}:${whenLabel(next, this.source.isPending(next.id), now).text}:${this.pressed}`;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -79,12 +102,10 @@ export class ScheduleWidgetBar implements Component {
 			return { handled: true, render: true };
 		}
 		if (event.type === "release") {
-			if (this.pressed) {
-				this.pressed = false;
-				this.invalidate();
-				return { handled: true, render: true };
-			}
-			return undefined;
+			if (!this.pressed) return undefined;
+			this.pressed = false;
+			this.invalidate();
+			return { handled: true, render: true };
 		}
 		if (event.type === "click") {
 			this.pressed = false;
@@ -99,9 +120,7 @@ export class ScheduleWidgetBar implements Component {
 		const w = Math.max(1, width);
 		const now = Date.now();
 		const sig = this.computeSignature(now);
-		if (this.cachedLines && this.cachedWidth === w && sig === this.lastSignature) {
-			return this.cachedLines;
-		}
+		if (this.cachedLines && this.cachedWidth === w && sig === this.lastSignature) return this.cachedLines;
 		this.lastSignature = sig;
 		this.cachedWidth = w;
 
@@ -110,34 +129,25 @@ export class ScheduleWidgetBar implements Component {
 			this.cachedLines = [];
 			return this.cachedLines;
 		}
-
-		const next = tasks[0];
-		const pendingCount = this.source.pendingCount();
 		const th = this.theme;
-		const badgeRaw = ` cron ${tasks.length} `;
-		const badge = this.pressed
-			? th.style(badgeRaw, { fg: "accent", bg: "selectedBg", bold: true })
-			: th.style(badgeRaw, { fg: "accent", bold: true });
-
-		const nextCountdown = this.source.isPending(next.id)
-			? th.fg("warning", "queued")
-			: th.fg("muted", `in ${formatCountdown(next.nextRunAt - now)}`);
-		const pendingTag = pendingCount > 0 ? ` ${th.fg("warning", `(${pendingCount} queued)`)}` : "";
-		const manageBtn = th.fg("accent", "[/cron]");
-		const leftPrefix = `${badge}${pendingTag} ${th.fg("dim", "next")} ${th.fg("accent", `#${next.id}`)} ${nextCountdown}`;
-
-		const rightWidth = visibleWidth(manageBtn);
-		const prefixWidth = visibleWidth(leftPrefix);
-		const promptBudget = w - prefixWidth - rightWidth - 6;
-
-		let left = leftPrefix;
-		if (promptBudget >= 10) {
-			left += ` ${th.fg("dim", "·")} ${th.fg("muted", firstLinePreview(next.prompt, promptBudget))}`;
+		const next = tasks[0];
+		const when = whenLabel(next, this.source.isPending(next.id), now);
+		const queued = this.source.pendingCount();
+		const tone = this.pressed ? "accent" : "dim";
+		const queuedText = queued > 0 ? th.fg("warning", `${queued} queued`) + th.fg("dim", " · ") : "";
+		const head = th.fg(tone, "◷ ");
+		const whenText = ` ${th.fg(when.tone === "warning" ? "warning" : "dim", when.text)}`;
+		// The next task's prompt matters most: the right side shrinks before the prompt does.
+		const rights = [`${tasks.length} scheduled · /cron`, `${tasks.length} · /cron`, ""];
+		let line = "";
+		for (const label of rights) {
+			const right = label ? queuedText + th.fg(tone, label) : "";
+			const budget = w - visibleWidth(head) - visibleWidth(whenText) - visibleWidth(right) - 2;
+			if (budget < 12 && label) continue;
+			const prompt = th.fg("muted", firstLinePreview(next.prompt, Math.max(4, budget)));
+			line = spread(`${head}${prompt}${whenText}`, right, w);
+			break;
 		}
-
-		const gap = w - visibleWidth(left) - rightWidth;
-		const line = gap >= 2 ? `${left}${" ".repeat(gap)}${manageBtn}` : left;
-
 		this.cachedLines = [truncateToWidth(line, w)];
 		return this.cachedLines;
 	}
@@ -163,29 +173,40 @@ export interface SchedulePanelActions {
 	deleteTask(id: string): boolean;
 }
 
-/**
- * Interactive floating overlay for /cron.
- * Supports full mouse interaction (row click, inline [Run] / [Del] buttons, footer buttons,
- * header [×], and mouse wheel scrolling) plus complete keyboard equivalents.
- */
-export class SchedulePanelOverlay implements Component {
-	readonly capturesViewportInput = true;
+type Notice = { readonly text: string; readonly tone: "success" | "warning" };
 
-	private selectedIndex = 0;
+/** The /cron manager, shown in the editor's place like Pi's built-in selectors. */
+export class SchedulePanel implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly keybindings: KeybindingsManager;
+	private readonly actions: SchedulePanelActions;
+	private readonly done: (result: SchedulePanelResult) => void;
+	/** Selection is tracked by task ID: the list re-sorts by nextRunAt every tick while the panel is open. */
+	private selectedId: string | undefined;
+	/** Row of the selected task at its last resolution; used to pick a neighbour when the task disappears. */
+	private selectedRow = 0;
+	/** The task a first delete press armed; a second press on the same task cancels it. */
+	private armedId: string | undefined;
+	private notice: Notice | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private hitRegions: OverlayHitRegion[] = [];
 	private pressedAction?: OverlayHitAction;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
-	private notice?: { text: string; tone: "info" | "warning" };
 
 	constructor(
-		private readonly tui: TUI,
-		private readonly theme: Theme,
-		private readonly keybindings: KeybindingsManager,
-		private readonly actions: SchedulePanelActions,
-		private readonly done: (result: SchedulePanelResult) => void,
+		tui: TUI,
+		theme: Theme,
+		keybindings: KeybindingsManager,
+		actions: SchedulePanelActions,
+		done: (result: SchedulePanelResult) => void,
 	) {
+		this.tui = tui;
+		this.theme = theme;
+		this.keybindings = keybindings;
+		this.actions = actions;
+		this.done = done;
 		this.timer = setInterval(() => {
 			this.invalidate();
 			this.tui.requestRender();
@@ -197,317 +218,262 @@ export class SchedulePanelOverlay implements Component {
 		this.done(result);
 	}
 
-	private maxVisibleTasks(): number {
-		const rows = this.tui.terminal.rows || 24;
-		// Reserve 6 rows for frame/header/hint/footer; each task takes 2 rows.
-		return Math.max(3, Math.min(10, Math.floor((rows - 10) / 2)));
+	private rows(): number {
+		return this.tui.terminal.rows || 24;
 	}
 
-	private executeAction(action: OverlayHitAction): boolean {
+	/** Resolve the selected task's current row in `tasks` (falling back to the same row, clamped). */
+	private resolveSelectedRow(tasks: readonly ScheduledTask[]): number {
+		const { row, id } = resolveSelection(
+			tasks.map((t) => t.id),
+			this.selectedId,
+			this.selectedRow,
+		);
+		this.selectedId = id;
+		this.selectedRow = Math.max(0, row);
+		return row;
+	}
+
+	private select(tasks: readonly ScheduledTask[], row: number): void {
+		const task = tasks[row];
+		if (!task) return;
+		if (task.id !== this.selectedId) this.armedId = undefined;
+		this.selectedId = task.id;
+		this.selectedRow = row;
+	}
+
+	/**
+	 * The task the highlighted row shows, or undefined when it has disappeared since the last render (fired or
+	 * deleted): actions must not hit a fallback row the user has not seen highlighted.
+	 */
+	private highlightedTask(tasks: readonly ScheduledTask[]): ScheduledTask | undefined {
+		const task = this.selectedId === undefined ? undefined : tasks.find((t) => t.id === this.selectedId);
+		if (!task) {
+			this.resolveSelectedRow(tasks);
+			this.refresh();
+		}
+		return task;
+	}
+
+	private refresh(): void {
+		this.invalidate();
+		this.tui.requestRender();
+	}
+
+	/** First press arms the highlighted task; a second press on the same task cancels it. */
+	private deletePressed(tasks: readonly ScheduledTask[]): void {
+		const target = this.highlightedTask(tasks);
+		if (!target) return;
+		if (this.armedId !== target.id) {
+			this.armedId = target.id;
+			this.notice = undefined;
+			this.refresh();
+			return;
+		}
+		this.armedId = undefined;
+		if (this.actions.deleteTask(target.id)) {
+			this.notice = { text: `Deleted ${firstLinePreview(target.prompt, 60)}`, tone: "success" };
+			// The deleted selection falls back to the task now at the same row on the next resolution.
+			this.selectedId = undefined;
+		}
+		this.refresh();
+	}
+
+	private runHighlighted(tasks: readonly ScheduledTask[]): void {
+		const target = this.highlightedTask(tasks);
+		if (target) this.close({ action: "run", id: target.id });
+	}
+
+	private executeAction(action: OverlayHitAction, clickCount = 1): void {
 		const tasks = this.actions.list();
 		switch (action.kind) {
 			case "close":
 			case "footer-close":
 				this.close(undefined);
-				return true;
+				return;
 			case "row":
-				if (action.taskIndex >= 0 && action.taskIndex < tasks.length) {
-					this.selectedIndex = action.taskIndex;
-					this.notice = undefined;
-					this.invalidate();
-					return true;
-				}
-				return false;
-			case "run": {
-				const target = tasks[action.taskIndex];
-				if (!target) return false;
-				this.close({ action: "run", id: target.id });
-				return true;
-			}
-			case "footer-run": {
-				const target = tasks[this.selectedIndex];
-				if (!target) return false;
-				this.close({ action: "run", id: target.id });
-				return true;
-			}
+			case "run":
 			case "delete": {
-				const target = tasks[action.taskIndex];
-				if (!target) return false;
-				if (this.actions.deleteTask(target.id)) {
-					this.notice = { text: `Cancelled #${target.id}`, tone: "warning" };
-					this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.actions.list().length - 1));
-					this.invalidate();
+				const row = tasks.findIndex((t) => t.id === action.taskId);
+				if (row < 0) return;
+				const wasSelected = tasks[row].id === this.selectedId;
+				this.select(tasks, row);
+				this.notice = undefined;
+				if (action.kind === "run" || (wasSelected && clickCount >= 2)) {
+					this.close({ action: "run", id: action.taskId });
+					return;
 				}
-				return true;
-			}
-			case "footer-delete": {
-				const target = tasks[this.selectedIndex];
-				if (!target) return false;
-				if (this.actions.deleteTask(target.id)) {
-					this.notice = { text: `Cancelled #${target.id}`, tone: "warning" };
-					this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.actions.list().length - 1));
-					this.invalidate();
+				if (action.kind === "delete") {
+					this.deletePressed(tasks);
+					return;
 				}
-				return true;
+				this.refresh();
+				return;
 			}
+			case "footer-run":
+				this.runHighlighted(tasks);
+				return;
+			case "footer-delete":
+				this.deletePressed(tasks);
+				return;
 		}
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		const tasks = this.actions.list();
-
 		if (event.type === "wheel" && event.wheelDelta) {
 			if (tasks.length === 0) return { handled: true, render: false };
-			const delta = event.wheelDelta < 0 ? -1 : 1;
-			const next = moveSelection(this.selectedIndex, delta, tasks.length, false);
-			const changed = next !== this.selectedIndex;
-			this.selectedIndex = next;
-			if (changed) this.invalidate();
-			return { handled: true, render: changed };
+			const current = this.resolveSelectedRow(tasks);
+			const next = moveSelection(current, event.wheelDelta < 0 ? -1 : 1, tasks.length, false);
+			if (next === current) return { handled: true, render: false };
+			this.select(tasks, next);
+			this.notice = undefined;
+			this.invalidate();
+			return { handled: true, render: true };
 		}
-
 		if (event.button !== "left") return undefined;
-
 		if (event.type === "press") {
-			const hit = hitTestRegions(this.hitRegions, event.x, event.y);
-			this.pressedAction = hit;
-			if (hit && (hit.kind === "row" || hit.kind === "run" || hit.kind === "delete")) {
-				this.selectedIndex = hit.taskIndex;
-				this.invalidate();
-				return { handled: true, focus: true, render: true };
-			}
+			this.pressedAction = hitTestRegions(this.hitRegions, event.x, event.y);
 			return { handled: true, focus: true, render: false };
 		}
-
 		if (event.type === "click") {
-			const hit = hitTestRegions(this.hitRegions, event.x, event.y) ?? this.pressedAction;
+			const hit = resolveClickAction(this.pressedAction, this.hitRegions, event.x, event.y);
 			this.pressedAction = undefined;
-			if (!hit) return { handled: true, render: false };
-			const changed = this.executeAction(hit);
-			return { handled: true, render: changed };
+			if (hit) this.executeAction(hit, event.clickCount ?? 1);
+			return { handled: true, render: true };
 		}
-
 		return undefined;
 	}
 
 	handleInput(data: string): void {
+		// The panel opens on the Enter that submits /cron; its key release (Kitty keyboard protocol) must not run a task.
+		if (isKeyRelease(data)) return;
 		const tasks = this.actions.list();
-
 		if (this.keybindings.matches(data, "tui.select.cancel") || data === "q" || data === "Q") {
 			this.close(undefined);
 			return;
 		}
-
 		if (tasks.length === 0) return;
+		const isDelete = data === "x" || data === "X" || data === "d" || data === "D" || matchesKey(data, "delete");
+		if (!isDelete) this.armedId = undefined;
 
 		if (this.keybindings.matches(data, "tui.select.up") || data === "k") {
-			this.selectedIndex = moveSelection(this.selectedIndex, -1, tasks.length, true);
+			this.select(tasks, moveSelection(this.resolveSelectedRow(tasks), -1, tasks.length, true));
 			this.notice = undefined;
-			this.invalidate();
-			this.tui.requestRender();
+			this.refresh();
 			return;
 		}
-
 		if (this.keybindings.matches(data, "tui.select.down") || data === "j") {
-			this.selectedIndex = moveSelection(this.selectedIndex, 1, tasks.length, true);
+			this.select(tasks, moveSelection(this.resolveSelectedRow(tasks), 1, tasks.length, true));
 			this.notice = undefined;
-			this.invalidate();
-			this.tui.requestRender();
+			this.refresh();
 			return;
 		}
-
-		if (this.keybindings.matches(data, "tui.select.confirm") || data === "r" || data === "R") {
-			this.executeAction({ kind: "footer-run" });
+		// Only Enter runs a task: a letter typed while the panel unexpectedly has focus must not start one.
+		if (this.keybindings.matches(data, "tui.select.confirm")) {
+			this.runHighlighted(tasks);
 			return;
 		}
-
-		if (data === "x" || data === "X" || data === "d" || data === "D" || matchesKey(data, "delete")) {
-			this.executeAction({ kind: "footer-delete" });
-			this.tui.requestRender();
+		if (isDelete) {
+			this.deletePressed(tasks);
+			return;
 		}
+		this.refresh();
 	}
 
-	private frameLine(content: string, innerWidth: number): string {
+	/** The line under the list: a notice, the delete confirmation, or the selected task's details. */
+	private detailLine(task: ScheduledTask | undefined, now: number): string {
 		const th = this.theme;
-		const clipped = truncateToWidth(content, innerWidth, "…");
-		const pad = Math.max(0, innerWidth - visibleWidth(clipped));
-		return th.fg("borderAccent", "│") + " " + clipped + " ".repeat(pad) + " " + th.fg("borderAccent", "│");
+		if (this.notice) {
+			const mark = this.notice.tone === "success" ? th.fg("success", "✓ ") : "";
+			return `   ${mark}${th.fg("muted", this.notice.text)}`;
+		}
+		if (!task) return "";
+		if (this.armedId === task.id) {
+			return `   ${th.fg("warning", "Press X again to delete this task")}`;
+		}
+		const bits = [
+			`#${task.id}`,
+			task.cron ? (task.cacheAligned5m ? `${task.cron} · 4m45s after the last request` : task.cron) : `once, ${task.delaySpec ?? "delay"}`,
+			task.runCount > 0 ? `ran ${task.runCount}×` : "not run yet",
+			task.recurring ? `expires ${formatShortLocalTime(task.expiresAt, now)}` : "removed after it runs",
+		];
+		return `   ${th.fg("muted", bits.join(" · "))}`;
 	}
 
 	render(width: number): string[] {
-		const w = Math.max(24, width);
+		const w = Math.max(20, width);
 		if (this.cachedLines && this.cachedWidth === w) return this.cachedLines;
 
 		const th = this.theme;
-		const innerWidth = Math.max(10, w - 4);
 		const now = Date.now();
 		const tasks = this.actions.list();
-		const maxVisible = this.maxVisibleTasks();
-		const win = computeListWindow(this.selectedIndex, tasks.length, maxVisible);
-		this.selectedIndex = win.selected;
-
+		const compact = isCompactPanel(this.rows());
+		const maxVisible = maxVisibleTasksForRows(this.rows());
+		const selectedRow = this.resolveSelectedRow(tasks);
+		const win = computeListWindow(selectedRow, tasks.length, maxVisible);
 		const lines: string[] = [];
 		const regions: OverlayHitRegion[] = [];
+		const border = th.fg("border", "─".repeat(w));
+		const blank = () => {
+			if (!compact) lines.push("");
+		};
 
-		// Row 0: Top border with title and clickable [×]
-		const titleText = ` Scheduled Tasks (${tasks.length}/50) `;
-		const closeBtnText = "[×]";
-		const topLeft = th.fg("borderAccent", "┌─") + th.style(titleText, { fg: "accent", bold: true });
-		const topRight = th.fg("muted", closeBtnText) + th.fg("borderAccent", "─┐");
-		const topFillCount = Math.max(1, w - visibleWidth(topLeft) - visibleWidth(topRight));
-		const topLine = topLeft + th.fg("borderAccent", "─".repeat(topFillCount)) + topRight;
-		const closeXStart = visibleWidth(topLeft) + topFillCount;
-		regions.push({
-			y: 0,
-			xStart: closeXStart,
-			xEnd: closeXStart + visibleWidth(closeBtnText),
-			action: { kind: "close" },
-		});
-		lines.push(truncateToWidth(topLine, w));
+		lines.push(border);
+		const count = tasks.length > 0 ? th.fg("muted", ` · ${tasks.length} scheduled`) : "";
+		const position = tasks.length > maxVisible ? th.fg("muted", `(${selectedRow + 1}/${tasks.length}) `) : "";
+		lines.push(spread(`   ${th.bold("Scheduled tasks")}${count}`, position, w));
+		blank();
 
-		// Row 1: Subheader / notice
-		const subText = this.notice
-			? th.fg(this.notice.tone === "warning" ? "warning" : "accent", this.notice.text)
-			: th.fg("dim", "Click row to select · click [Run] / [Del] · wheel to scroll");
-		lines.push(this.frameLine(subText, innerWidth));
-
-		// Task rows
 		if (tasks.length === 0) {
-			lines.push(this.frameLine("", innerWidth));
-			lines.push(
-				this.frameLine(
-					th.fg("dim", "No scheduled tasks. Use /loop 5m <prompt> or ask Pi to schedule one."),
-					innerWidth,
-				),
-			);
-			lines.push(this.frameLine("", innerWidth));
+			lines.push(`   ${th.fg("muted", "No scheduled tasks")}`);
+			lines.push(`   ${th.fg("dim", "Use /loop 5m <prompt>, or ask Pi to schedule one")}`);
 		} else {
-			for (let idx = win.start; idx < win.end; idx++) {
-				const task = tasks[idx];
-				const isSelected = idx === this.selectedIndex;
-				const isPending = this.actions.isPending(task.id);
-				const spec = task.cron
-					? task.cacheAligned5m
-						? `${task.cron} · 4m45s`
-						: task.cron
-					: `once (${task.delaySpec ?? "delay"})`;
-				const timing = isPending
-					? th.fg("warning", "queued")
-					: Number.isFinite(task.nextRunAt)
-						? th.fg("muted", `in ${formatCountdown(task.nextRunAt - now)} (${formatShortLocalTime(task.nextRunAt, now)})`)
-						: th.fg("dim", "pending");
-
-				const runBtn = "[Run]";
-				const delBtn = "[Del]";
-				const buttonsPlainWidth = visibleWidth(runBtn) + 1 + visibleWidth(delBtn);
-
-				const marker = isSelected ? th.fg("accent", "▸ ") : "  ";
-				const idSpan = isSelected
-					? th.style(`#${task.id}`, { fg: "accent", bold: true })
-					: th.fg("accent", `#${task.id}`);
-				const runsSpan = th.fg("dim", `#${task.runCount}`);
-				const leftInfo = `${marker}${idSpan} ${th.fg("text", spec)}  ${timing}  ${runsSpan}`;
-
-				const showInlineButtons = innerWidth >= 46;
-				const rowY = lines.length;
-
-				if (showInlineButtons) {
-					const maxLeftW = Math.max(8, innerWidth - buttonsPlainWidth - 2);
-					const clippedLeft = truncateToWidth(leftInfo, maxLeftW, "…");
-					const pad = Math.max(1, innerWidth - visibleWidth(clippedLeft) - buttonsPlainWidth);
-					const runStyled = isSelected ? th.fg("success", runBtn) : th.fg("dim", runBtn);
-					const delStyled = isSelected ? th.fg("error", delBtn) : th.fg("dim", delBtn);
-					const rowContent = `${clippedLeft}${" ".repeat(pad)}${runStyled} ${delStyled}`;
-					const styledRow = isSelected ? th.bg("selectedBg", rowContent) : rowContent;
-					lines.push(this.frameLine(styledRow, innerWidth));
-
-					// Base row hit region first, then specific button regions (last-added wins)
-					regions.push({ y: rowY, xStart: 2, xEnd: 2 + innerWidth, action: { kind: "row", taskIndex: idx } });
-					const runX = 2 + visibleWidth(clippedLeft) + pad;
-					regions.push({
-						y: rowY,
-						xStart: runX,
-						xEnd: runX + visibleWidth(runBtn),
-						action: { kind: "run", taskIndex: idx },
-					});
-					const delX = runX + visibleWidth(runBtn) + 1;
-					regions.push({
-						y: rowY,
-						xStart: delX,
-						xEnd: delX + visibleWidth(delBtn),
-						action: { kind: "delete", taskIndex: idx },
-					});
-				} else {
-					const rowContent = truncateToWidth(leftInfo, innerWidth, "…");
-					const styledRow = isSelected ? th.bg("selectedBg", rowContent) : rowContent;
-					lines.push(this.frameLine(styledRow, innerWidth));
-					regions.push({ y: rowY, xStart: 2, xEnd: 2 + innerWidth, action: { kind: "row", taskIndex: idx } });
-				}
-
-				// Second line: prompt preview
-				const promptY = lines.length;
-				const promptLine = `  ${th.fg(isSelected ? "text" : "muted", firstLinePreview(task.prompt, Math.max(12, innerWidth - 2)))}`;
-				const promptPadded = promptLine + " ".repeat(Math.max(0, innerWidth - visibleWidth(promptLine)));
-				lines.push(this.frameLine(isSelected ? th.bg("selectedBg", promptPadded) : promptLine, innerWidth));
-				regions.push({ y: promptY, xStart: 2, xEnd: 2 + innerWidth, action: { kind: "row", taskIndex: idx } });
+			const visible = tasks.slice(win.start, win.end);
+			const columns = taskRowColumns(visible, (id) => this.actions.isPending(id), now, w, 3);
+			for (const task of visible) {
+				const selected = task.id === this.selectedId;
+				const armed = selected && this.armedId === task.id;
+				const prefix = selected ? ` ${th.fg(armed ? "warning" : "accent", "→")} ` : "   ";
+				regions.push({ y: lines.length, xStart: 0, xEnd: w, action: { kind: "row", taskId: task.id } });
+				lines.push(taskRow(th, task, { prefix, selected, pending: this.actions.isPending(task.id), now, width: w, columns }));
 			}
 		}
+		blank();
+		lines.push(this.detailLine(tasks.find((t) => t.id === this.selectedId), now));
+		blank();
 
-		// Divider
-		lines.push(truncateToWidth(th.fg("borderAccent", "├" + "─".repeat(Math.max(0, w - 2)) + "┤"), w));
-
-		// Footer buttons row
-		const footerY = lines.length;
-		const fRun = "[r Run]";
-		const fDel = "[x Delete]";
-		const fClose = "[Esc Close]";
-		const countStr = tasks.length > 0 ? `(${this.selectedIndex + 1}/${tasks.length})` : "(0/0)";
-
+		// Key hints, dim like Pi's selectors; each action is also clickable.
 		const hasTasks = tasks.length > 0;
-		const fRunStyled = hasTasks ? th.fg("success", fRun) : th.fg("dim", fRun);
-		const fDelStyled = hasTasks ? th.fg("error", fDel) : th.fg("dim", fDel);
-		const fCloseStyled = th.fg("muted", fClose);
-
-		const footerLeft = `${fRunStyled}  ${fDelStyled}  ${fCloseStyled}`;
-		const footerRight = th.fg("dim", countStr);
-		const footerGap = innerWidth - visibleWidth(footerLeft) - visibleWidth(footerRight);
-		const footerContent =
-			footerGap >= 2 ? `${footerLeft}${" ".repeat(footerGap)}${footerRight}` : footerLeft;
-		lines.push(this.frameLine(footerContent, innerWidth));
-
-		let cursorX = 2;
-		if (hasTasks) {
-			regions.push({
-				y: footerY,
-				xStart: cursorX,
-				xEnd: cursorX + visibleWidth(fRun),
-				action: { kind: "footer-run" },
-			});
-		}
-		cursorX += visibleWidth(fRun) + 2;
-		if (hasTasks) {
-			regions.push({
-				y: footerY,
-				xStart: cursorX,
-				xEnd: cursorX + visibleWidth(fDel),
-				action: { kind: "footer-delete" },
-			});
-		}
-		cursorX += visibleWidth(fDel) + 2;
-		regions.push({
-			y: footerY,
-			xStart: cursorX,
-			xEnd: cursorX + visibleWidth(fClose),
-			action: { kind: "footer-close" },
+		const hints: { label: string; action?: OverlayHitAction }[] = [
+			...(hasTasks
+				? [
+						{ label: `${keyLabel(this.keybindings, "tui.select.confirm", "enter")} to run now`, action: { kind: "footer-run" } as const },
+						{ label: "X to delete", action: { kind: "footer-delete" } as const },
+						{ label: "↑↓ to move" },
+					]
+				: []),
+			{ label: `${keyLabel(this.keybindings, "tui.select.cancel", "escape")} to close`, action: { kind: "footer-close" } as const },
+		];
+		const hintY = lines.length;
+		let x = 3;
+		let hintLine = "   ";
+		hints.forEach((hint, index) => {
+			if (index > 0) {
+				hintLine += th.fg("dim", " · ");
+				x += 3;
+			}
+			if (hint.action) regions.push({ y: hintY, xStart: x, xEnd: x + visibleWidth(hint.label), action: hint.action });
+			hintLine += th.fg("dim", hint.label);
+			x += visibleWidth(hint.label);
 		});
-
-		// Bottom border
-		lines.push(truncateToWidth(th.fg("borderAccent", "└" + "─".repeat(Math.max(0, w - 2)) + "┘"), w));
+		lines.push(hintLine);
+		lines.push(border);
 
 		this.hitRegions = regions;
 		this.cachedWidth = w;
-		this.cachedLines = lines;
-		return lines;
+		this.cachedLines = lines.map((line) => truncateToWidth(line, w));
+		return this.cachedLines;
 	}
 
 	invalidate(): void {

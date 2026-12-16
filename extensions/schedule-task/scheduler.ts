@@ -2,7 +2,7 @@
  * Pure session-scoped scheduled task manager:
  * - Up to 50 tasks per session, 8-char hex IDs, 30-day recurring TTL
  * - 5-field local vixie-cron + relative `delay` one-shot reminders
- * - Every-5-minute cron settles-anchored 4m45s cadence to preserve 5-minute prompt caches
+ * - Every-5-minute cron runs 4m45s after the settled turn's last provider request to preserve 5-minute prompt caches
  * - Coalesces missed ticks while busy (no catch-up) and coordinates with Pi's CacheWarmer
  * - Branch-aware reconstruction via `getBranch()` scoped to `originSessionId`
  *
@@ -204,7 +204,7 @@ export class ScheduleManager {
 	private readonly tasks = new Map<string, InternalTask>();
 	/** Deduplicated queue of due task IDs awaiting an idle delivery window. */
 	private readonly pendingDue = new Map<string, "scheduled" | "manual">();
-	/** IDs of `cacheAligned5m` tasks delivered in the active turn, to re-anchor on settlement. */
+	/** IDs of `cacheAligned5m` tasks delivered in the active turn, to re-anchor when it settles. */
 	private readonly active5mTurnIds = new Set<string>();
 
 	constructor(options: { now?: () => number; idGen?: () => string } = {}) {
@@ -446,7 +446,7 @@ export class ScheduleManager {
 					reason: isOneShot ? "fired" : "expired",
 				});
 			} else if (task.cacheAligned5m) {
-				// Mark for re-anchor once this turn settles so 4m45s measures from cache write time
+				// Mark for re-anchor once this turn settles so 4m45s measures from the last provider request
 				this.active5mTurnIds.add(id);
 				task.nextRunAt = now + FIVE_MIN_CACHE_MS;
 			}
@@ -456,9 +456,14 @@ export class ScheduleManager {
 		return { deliveries, tombstones };
 	}
 
-	// Re-anchor every-5-minute tasks that ran in the just-settled turn to now + 4m45s,
-	// so the next firing hits the 5-minute prompt cache written at turn completion.
-	onTurnSettled(now = this.nowFn()): void {
+	/**
+	 * Re-anchor every-5-minute tasks that ran in the just-settled turn to 4m45s after `lastRequestAt`, the start
+	 * of the turn's last provider request (when Pi's CacheWarmer starts its prompt-cache clock), so the next firing
+	 * lands 15s before that cache expires. Falls back to `now` (settlement) when no request was seen; a request
+	 * older than 4m45s fires on the next tick.
+	 */
+	onTurnSettled(now = this.nowFn(), lastRequestAt?: number): void {
+		const anchor = lastRequestAt !== undefined && lastRequestAt <= now ? lastRequestAt : now;
 		for (const id of this.active5mTurnIds) {
 			const entry = this.tasks.get(id);
 			if (!entry || !entry.task.cacheAligned5m || entry.expiringFinal) continue;
@@ -466,7 +471,7 @@ export class ScheduleManager {
 				entry.expiringFinal = true;
 				continue;
 			}
-			entry.task.nextRunAt = now + FIVE_MIN_CACHE_MS;
+			entry.task.nextRunAt = Math.max(now, anchor + FIVE_MIN_CACHE_MS);
 		}
 		this.active5mTurnIds.clear();
 	}

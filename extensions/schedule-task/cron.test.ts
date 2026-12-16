@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	describeSchedule,
 	formatCountdown,
 	intervalToCron,
 	isEveryFiveMinutes,
@@ -120,9 +121,122 @@ test("intervalToCron and parseLoopCommand round seconds and non-clean steps", ()
 	assert.throws(() => parseLoopCommand("5m"), /Usage:/);
 });
 
+test("intervalToCron rounds day-or-longer intervals to daily or weekly, never a day-of-month step", () => {
+	// 2026-06-10 is a Wednesday (DOW 3)
+	const fixedNow = new Date(2026, 5, 10, 14, 22, 0, 0).getTime();
+	const daily = { cron: "22 14 * * *", pickedLabel: "1d" };
+	const weekly = { cron: "22 14 * * 3", pickedLabel: "7d" };
+	const cases: [string, { cron: string; pickedLabel: string }, boolean][] = [
+		["1d", daily, false],
+		["24h", daily, false],
+		["1440m", daily, false],
+		["2d", daily, true],
+		["36h", daily, true],
+		["2880m", daily, true],
+		["4d", daily, true], // exact tie between 1d and 7d keeps the shorter cadence
+		["5d", weekly, true],
+		["100h", weekly, true],
+		["7d", weekly, false],
+		["168h", weekly, false],
+		["10080m", weekly, false],
+		["30d", weekly, true],
+		["20h", daily, true],
+	];
+	for (const [token, expected, rounded] of cases) {
+		const got = intervalToCron(token, fixedNow);
+		assert.deepEqual(got, { ...expected, rounded }, token);
+		assert.ok(!got.cron.split(" ")[2].includes("/"), `${token} must not use a day-of-month step`);
+	}
+	assert.equal(parseLoopCommand("2d rotate logs", fixedNow).rounded, true);
+});
+
+test("nextCronMatch treats any DOM/DOW field starting with '*' as unrestricted (vixie-cron)", () => {
+	const p = parseCron("0 9 */2 * 1");
+	assert.equal(p.domWildcard, true);
+	assert.equal(p.dowWildcard, false);
+	// 2026-12-15 is a Tuesday: AND rule -> next odd-day Monday is Dec 21, not Thu Dec 17
+	const tue = new Date(2026, 11, 15, 10, 0, 0, 0).getTime();
+	const next = nextCronMatch(p, tue);
+	assert.ok(next !== undefined);
+	const d = new Date(next);
+	assert.equal(d.getMonth(), 11);
+	assert.equal(d.getDate(), 21);
+	assert.equal(d.getDay(), 1);
+	assert.equal(d.getHours(), 9);
+});
+
+function withTimeZone(tz: string, fn: () => void): void {
+	const previous = process.env.TZ;
+	process.env.TZ = tz;
+	try {
+		fn();
+	} finally {
+		if (previous === undefined) delete process.env.TZ;
+		else process.env.TZ = previous;
+	}
+}
+
+function nextUtc(expr: string, afterUtc: number): number | undefined {
+	return nextCronMatch(parseCron(expr), afterUtc);
+}
+
+test("nextCronMatch follows vixie-cron DST rules on the fall-back transition (America/New_York)", () => {
+	withTimeZone("America/New_York", () => {
+		// 2026-11-01: 02:00 EDT (06:00Z) falls back to 01:00 EST; 01:xx occurs twice.
+		// Wildcard jobs follow real time: */10 runs in both passes.
+		assert.equal(nextUtc("*/10 * * * *", Date.UTC(2026, 10, 1, 6, 20)), Date.UTC(2026, 10, 1, 6, 30)); // 01:20 EST -> 01:30 EST
+		assert.equal(nextUtc("*/10 * * * *", Date.UTC(2026, 10, 1, 5, 50)), Date.UTC(2026, 10, 1, 6, 0)); // 01:50 EDT -> 01:00 EST
+		assert.equal(nextUtc("0 * * * *", Date.UTC(2026, 10, 1, 5, 0)), Date.UTC(2026, 10, 1, 6, 0)); // 01:00 EDT -> 01:00 EST
+		assert.equal(nextUtc("0 * * * *", Date.UTC(2026, 10, 1, 6, 0)), Date.UTC(2026, 10, 1, 7, 0)); // 01:00 EST -> 02:00 EST
+		// Fixed-time jobs run once, in the first pass.
+		assert.equal(nextUtc("30 1 * * *", Date.UTC(2026, 10, 1, 5, 20)), Date.UTC(2026, 10, 1, 5, 30)); // 01:30 EDT
+		assert.equal(nextUtc("30 1 * * *", Date.UTC(2026, 10, 1, 5, 40)), Date.UTC(2026, 10, 2, 6, 30)); // not 01:30 EST; Nov 2 01:30 EST
+		assert.equal(nextUtc("30 1 * * *", Date.UTC(2026, 10, 1, 6, 20)), Date.UTC(2026, 10, 2, 6, 30)); // from 01:20 EST
+	});
+});
+
+test("nextCronMatch follows vixie-cron DST rules on the spring-forward transition (America/New_York)", () => {
+	withTimeZone("America/New_York", () => {
+		// 2026-03-08: 02:00 EST (07:00Z) springs forward to 03:00 EDT; 02:xx does not exist.
+		// Fixed-time job in the gap runs once at the first minute after it, then normally the next day.
+		assert.equal(nextUtc("30 2 * * *", Date.UTC(2026, 2, 7, 17, 0)), Date.UTC(2026, 2, 8, 7, 0)); // Mar 8 03:00 EDT
+		assert.equal(nextUtc("30 2 * * *", Date.UTC(2026, 2, 8, 7, 0)), Date.UTC(2026, 2, 9, 6, 30)); // Mar 9 02:30 EDT
+		assert.equal(nextUtc("0 3 * * *", Date.UTC(2026, 2, 8, 6, 50)), Date.UTC(2026, 2, 8, 7, 0)); // 03:00 EDT exists
+		// Wildcard jobs simply resume after the skipped hour.
+		assert.equal(nextUtc("*/10 2 * * *", Date.UTC(2026, 2, 8, 6, 55)), Date.UTC(2026, 2, 9, 6, 0)); // skips Mar 8
+		assert.equal(nextUtc("*/15 * * * *", Date.UTC(2026, 2, 8, 6, 50)), Date.UTC(2026, 2, 8, 7, 0)); // 01:50 EST -> 03:00 EDT
+	});
+});
+
+test("nextCronMatch is unchanged in a zone without DST (Asia/Shanghai)", () => {
+	withTimeZone("Asia/Shanghai", () => {
+		// UTC+8 all year: 2026-03-08 02:30 local = 2026-03-07 18:30Z
+		assert.equal(nextUtc("30 2 * * *", Date.UTC(2026, 2, 7, 12, 0)), Date.UTC(2026, 2, 7, 18, 30));
+		assert.equal(nextUtc("*/10 * * * *", Date.UTC(2026, 10, 1, 6, 20)), Date.UTC(2026, 10, 1, 6, 30));
+		assert.equal(nextUtc("*/10 * * * *", Date.UTC(2026, 10, 1, 6, 25, 30)), Date.UTC(2026, 10, 1, 6, 30));
+		assert.equal(nextUtc("0 0 1 1 *", Date.UTC(2026, 5, 1, 0, 0)), Date.UTC(2026, 11, 31, 16, 0));
+	});
+});
+
 test("formatCountdown produces compact human-readable strings", () => {
 	assert.equal(formatCountdown(0), "due");
 	assert.equal(formatCountdown(45_000), "45s");
 	assert.equal(formatCountdown(285_000), "4m45s");
 	assert.equal(formatCountdown(3_600_000), "1h");
+});
+
+test("describeSchedule gives short human labels and falls back to the expression", () => {
+	assert.equal(describeSchedule({}), "once");
+	assert.equal(describeSchedule({ cron: "*/5 * * * *" }), "every 5m");
+	assert.equal(describeSchedule({ cron: "*/1 * * * *" }), "every minute");
+	assert.equal(describeSchedule({ cron: "* * * * *" }), "every minute");
+	assert.equal(describeSchedule({ cron: "0 * * * *" }), "hourly");
+	assert.equal(describeSchedule({ cron: "15 * * * *" }), "hourly at :15");
+	assert.equal(describeSchedule({ cron: "0 */2 * * *" }), "every 2h");
+	assert.equal(describeSchedule({ cron: "49 17 * * *" }), "daily 17:49");
+	assert.equal(describeSchedule({ cron: "0 9 * * 1" }), "Mon 09:00");
+	assert.equal(describeSchedule({ cron: "0 9 * * 7" }), "Sun 09:00");
+	assert.equal(describeSchedule({ cron: "30 8 * * 1-5" }), "weekdays 08:30");
+	assert.equal(describeSchedule({ cron: "0 9 1 * *" }), "0 9 1 * *");
+	assert.equal(describeSchedule({ cron: "0 9-17 * * *" }), "0 9-17 * * *");
 });

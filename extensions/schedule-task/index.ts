@@ -4,8 +4,8 @@
  * Aligns with Claude Code's session-scoped scheduled tasks (/loop + CronCreate/CronList/CronDelete):
  * - Tools: `cron_create`, `cron_list`, `cron_delete` (with outputSchema for codemode compatibility)
  * - Commands: `/loop <interval> <prompt>` and `/cron`
- * - Mouse + keyboard TUI: 1-line clickable `setWidget` bar below the editor (zero conflict with
- *   background-task's `setFooter`) + floating `/cron` overlay supporting click/wheel/keyboard
+ * - TUI in Pi's own selector style: a quiet clickable `setWidget` line below the editor (zero conflict with
+ *   background-task's `setFooter`) and a `/cron` manager in the editor's place, for keyboard and mouse
  * - Safe between-turn delivery: queues due tasks in memory while busy (coalesced, no catch-up),
  *   avoids losing tasks on Esc abort or deadlocking after /compact, and coordinates with CacheWarmer
  * - Session branch persistence via `pi.appendEntry()` + `getBranch()` scoped to `originSessionId`
@@ -14,6 +14,7 @@
 import { Type } from "typebox";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	describeSchedule,
 	firstLinePreview,
 	formatCountdown,
 	formatLocalDateTime,
@@ -43,7 +44,7 @@ import {
 	ScheduleManager,
 	reconstructTasksFromBranch,
 } from "./scheduler.ts";
-import { SchedulePanelOverlay, type SchedulePanelResult, ScheduleWidgetBar } from "./ui.ts";
+import { SchedulePanel, type SchedulePanelResult, ScheduleWidgetBar } from "./ui.ts";
 
 const WIDGET_KEY = "schedule-task-bar";
 const TICK_INTERVAL_MS = 1000;
@@ -120,6 +121,8 @@ export default function (pi: ExtensionAPI) {
 	let uiPromptDepth = 0;
 	let abortCooldownUntil = 0;
 	let sessionActive = false;
+	/** Send time of the active run's latest provider request: Pi's CacheWarmer starts its prompt-cache clock there. */
+	let lastProviderRequestAt: number | undefined;
 
 	function persistEvent(event: ScheduleEntryEvent): void {
 		pi.appendEntry(SCHEDULE_ENTRY_TYPE, event);
@@ -275,7 +278,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			result = await ctx.ui.custom<SchedulePanelResult>(
 				(tui, theme, keybindings, done) =>
-					new SchedulePanelOverlay(
+					new SchedulePanel(
 						tui,
 						theme,
 						keybindings,
@@ -292,15 +295,6 @@ export default function (pi: ExtensionAPI) {
 						},
 						done,
 					),
-				{
-					overlay: true,
-					overlayOptions: {
-						anchor: "center",
-						width: "84%",
-						minWidth: 50,
-						maxHeight: "75%",
-					},
-				},
 			);
 		} finally {
 			panelOpen = false;
@@ -310,7 +304,7 @@ export default function (pi: ExtensionAPI) {
 		if (result?.action === "run") {
 			if (manager.triggerNow(result.id)) {
 				if (!ctx.isIdle()) {
-					ctx.ui.notify(`Queued #${result.id} to run when current turn settles.`, "info");
+					ctx.ui.notify("Runs as soon as the current turn finishes", "info");
 				}
 				abortCooldownUntil = 0;
 				tryFlush(ctx, Date.now());
@@ -329,6 +323,7 @@ export default function (pi: ExtensionAPI) {
 		uiPromptDepth = 0;
 		abortCooldownUntil = 0;
 		panelOpen = false;
+		lastProviderRequestAt = undefined;
 
 		if (!ctx.hasUI) {
 			sessionActive = false;
@@ -377,11 +372,21 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	// Observe-only: returning undefined keeps the payload. Requests sent while idle are ignored; any request
+	// sent during a run counts, since each one restarts the prompt-cache clock.
+	pi.on("before_provider_request", (_event, ctx) => {
+		if (!sessionActive || ctx.isIdle()) return undefined;
+		lastProviderRequestAt = Date.now();
+		return undefined;
+	});
+
 	pi.on("agent_settled", async (event, ctx) => {
 		activeCtx = ctx;
+		const lastRequestAt = lastProviderRequestAt;
+		lastProviderRequestAt = undefined;
 		if (!sessionActive) return;
 		const now = Date.now();
-		manager.onTurnSettled(now);
+		manager.onTurnSettled(now, lastRequestAt);
 		if (event.aborted) {
 			abortCooldownUntil = now + ABORT_COOLDOWN_MS;
 			syncWidget(ctx);
@@ -407,6 +412,7 @@ export default function (pi: ExtensionAPI) {
 		activeCtx = undefined;
 		uiPromptDepth = 0;
 		panelOpen = false;
+		lastProviderRequestAt = undefined;
 	});
 
 	// ── Tools ─────────────────────────────────────────────────────────────────
@@ -463,7 +469,7 @@ export default function (pi: ExtensionAPI) {
 			const nowLocal = formatLocalDateTime(now);
 			const nextLocal = formatLocalDateTime(task.nextRunAt);
 			const cadenceNote = task.cacheAligned5m
-				? " (fires every 4m45s after turn settlement to preserve the 5-minute prompt cache)"
+				? " (fires 4m45s after the start of each run's last model request to preserve the 5-minute prompt cache)"
 				: "";
 			const expiryNote = task.recurring
 				? ` · expires ${formatLocalDateTime(task.expiresAt)}`
@@ -594,12 +600,9 @@ export default function (pi: ExtensionAPI) {
 				});
 				persistEvent(event);
 				syncWidget(ctx);
-				const roundNote = parsed.rounded
-					? ` (rounded ${parsed.intervalInput} → ${parsed.pickedLabel})`
-					: "";
-				const cacheNote = task.cacheAligned5m ? " · 4m45s cache-aligned" : "";
+				const roundNote = parsed.rounded ? ` (${parsed.intervalInput} rounded to ${parsed.pickedLabel})` : "";
 				ctx.ui.notify(
-					`Scheduled #${task.id} [${task.cron}]${roundNote}${cacheNote} · next ${formatShortLocalTime(task.nextRunAt, Date.now())}`,
+					`Scheduled ${describeSchedule(task)}${roundNote} · next ${formatShortLocalTime(task.nextRunAt, Date.now())} · ${firstLinePreview(task.prompt, 48)}`,
 					"info",
 				);
 			} catch (err) {

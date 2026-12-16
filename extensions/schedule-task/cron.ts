@@ -10,8 +10,12 @@ export interface ParsedCron {
 	readonly doms: ReadonlySet<number>;
 	readonly months: ReadonlySet<number>;
 	readonly dows: ReadonlySet<number>;
+	// vixie-cron DOM_STAR / DOW_STAR: the field starts with "*" (e.g. "*" or "*/2").
 	readonly domWildcard: boolean;
 	readonly dowWildcard: boolean;
+	/** vixie-cron MIN_STAR / HR_STAR: the field starts with "*"; either one makes this a wildcard job for DST. */
+	readonly minuteWildcard: boolean;
+	readonly hourWildcard: boolean;
 }
 
 const FOUR_YEARS_MS = 4 * 366 * 24 * 60 * 60 * 1000;
@@ -113,8 +117,10 @@ export function parseCron(expression: string): ParsedCron {
 		doms: parseField(domF, 1, 31, "day-of-month"),
 		months: parseField(monthF, 1, 12, "month"),
 		dows: parseField(dowF, 0, 7, "day-of-week", true),
-		domWildcard: domF === "*",
-		dowWildcard: dowF === "*",
+		domWildcard: domF.startsWith("*"),
+		dowWildcard: dowF.startsWith("*"),
+		minuteWildcard: minF.startsWith("*"),
+		hourWildcard: hourF.startsWith("*"),
 	};
 }
 
@@ -122,7 +128,7 @@ export function parseCron(expression: string): ParsedCron {
 function matchesDay(parsed: ParsedCron, d: Date): boolean {
 	const domMatch = parsed.doms.has(d.getDate());
 	const dowMatch = parsed.dows.has(d.getDay());
-	// Standard vixie-cron: when BOTH DOM and DOW are restricted (neither is pure '*'),
+	// Standard vixie-cron: when BOTH DOM and DOW are restricted (neither starts with '*'),
 	// a day matches if EITHER field matches; otherwise BOTH must match.
 	if (!parsed.domWildcard && !parsed.dowWildcard) {
 		return domMatch || dowMatch;
@@ -130,43 +136,82 @@ function matchesDay(parsed: ParsedCron, d: Date): boolean {
 	return domMatch && dowMatch;
 }
 
+/** Whether wall-clock minute-of-day `wall` (hour * 60 + minute) matches the minute and hour fields. */
+function matchesWallMinute(parsed: ParsedCron, wall: number): boolean {
+	return parsed.hours.has(Math.floor(wall / 60)) && parsed.minutes.has(wall % 60);
+}
+
 /**
- * Find the next local wall-clock timestamp strictly after `afterMs` matching `parsed`.
- * Bounded to 4 years so impossible dates (e.g. `0 0 31 2 *`) return `undefined` instead of hanging.
+ * Scan the real minutes of one matching local day, from its first instant up to the next day's first instant,
+ * and return the first run strictly after `afterMs`. Follows vixie-cron's DST rules:
+ * - wildcard jobs (minute or hour field starts with '*') follow real elapsed time: they run in both passes of a
+ *   repeated hour and simply resume after a skipped hour;
+ * - fixed-time jobs run once in a repeated hour (first occurrence), and when their wall time falls in a
+ *   spring-forward gap they run once at the first minute after the gap.
+ */
+function scanDay(parsed: ParsedCron, date: number, dayStart: number, dayEnd: number, afterMs: number): number | undefined {
+	const fixedTime = !parsed.minuteWildcard && !parsed.hourWildcard;
+	const seen = new Set<number>();
+	// The minute before the day's first instant; a day whose midnight is skipped starts after a gap.
+	let prevWall = -1;
+	for (let t = dayStart; t < dayEnd; t += 60_000) {
+		const local = new Date(t);
+		// Repeated tail of the previous day when a fall-back crosses midnight.
+		if (local.getDate() !== date) continue;
+		const wall = local.getHours() * 60 + local.getMinutes();
+		let due = matchesWallMinute(parsed, wall);
+		if (fixedTime) {
+			if (seen.has(wall)) {
+				due = false;
+			} else if (!due) {
+				for (let skipped = prevWall + 1; skipped < wall; skipped++) {
+					if (matchesWallMinute(parsed, skipped)) {
+						due = true;
+						break;
+					}
+				}
+			}
+			seen.add(wall);
+		}
+		prevWall = wall;
+		if (due && t > afterMs) return t;
+	}
+	return undefined;
+}
+
+/**
+ * Find the next local wall-clock timestamp strictly after `afterMs` matching `parsed`, DST-correct
+ * (see `scanDay`). Non-matching months and days are skipped by calendar date; a matching day is scanned
+ * minute by minute in real time. Bounded to 4 years so impossible dates (e.g. `0 0 31 2 *`) return
+ * `undefined` instead of hanging.
  */
 export function nextCronMatch(parsed: ParsedCron, afterMs: number): number | undefined {
-	const d = new Date(afterMs);
-	d.setSeconds(0, 0);
-	d.setMinutes(d.getMinutes() + 1);
-	if (d.getTime() <= afterMs) {
-		d.setMinutes(d.getMinutes() + 1);
-	}
-
 	const limitMs = afterMs + FOUR_YEARS_MS;
-	for (let step = 0; step < MAX_SEARCH_ITERATIONS && d.getTime() <= limitMs; step++) {
-		if (!parsed.months.has(d.getMonth() + 1)) {
-			d.setMonth(d.getMonth() + 1, 1);
-			d.setHours(0, 0, 0, 0);
+	const start = new Date(afterMs);
+	let year = start.getFullYear();
+	let month = start.getMonth();
+	let date = start.getDate();
+
+	for (let step = 0; step < MAX_SEARCH_ITERATIONS; step++) {
+		// Local midnight, or the day's first instant when midnight falls in a DST gap.
+		const day = new Date(year, month, date);
+		year = day.getFullYear();
+		month = day.getMonth();
+		date = day.getDate();
+		const dayStart = day.getTime();
+		if (dayStart > limitMs) return undefined;
+
+		if (!parsed.months.has(month + 1)) {
+			month += 1;
+			date = 1;
 			continue;
 		}
-		if (!matchesDay(parsed, d)) {
-			d.setDate(d.getDate() + 1);
-			d.setHours(0, 0, 0, 0);
-			continue;
+		if (matchesDay(parsed, day)) {
+			const dayEnd = new Date(year, month, date + 1).getTime();
+			const found = scanDay(parsed, date, dayStart, dayEnd, afterMs);
+			if (found !== undefined) return found;
 		}
-		if (!parsed.hours.has(d.getHours())) {
-			d.setHours(d.getHours() + 1, 0, 0, 0);
-			continue;
-		}
-		if (!parsed.minutes.has(d.getMinutes())) {
-			d.setMinutes(d.getMinutes() + 1, 0, 0);
-			continue;
-		}
-		if (d.getTime() <= afterMs) {
-			d.setMinutes(d.getMinutes() + 1, 0, 0);
-			continue;
-		}
-		return d.getTime();
+		date += 1;
 	}
 	return undefined;
 }
@@ -211,9 +256,27 @@ function nearestOf<T extends number>(target: number, choices: readonly T[]): T {
 	return choices.reduce((best, cur) => (Math.abs(cur - target) < Math.abs(best - target) ? cur : best));
 }
 
+const DAY_MINUTES = 24 * 60;
+const WEEK_MINUTES = 7 * DAY_MINUTES;
+
+/**
+ * Daily (`M H * * *`) or weekly (`M H * * <today's DOW>`) cron at the current local time, whichever is nearer:
+ * the only multi-day cadences a 5-field cron expresses exactly (a day-of-month step restarts every month).
+ */
+function dayOrWeekCron(totalMinutes: number, nowMs: number): { cron: string; pickedLabel: string; rounded: boolean } {
+	const d = new Date(nowMs);
+	const weekly = nearestOf(totalMinutes, [DAY_MINUTES, WEEK_MINUTES]) === WEEK_MINUTES;
+	return {
+		cron: weekly ? `${d.getMinutes()} ${d.getHours()} * * ${d.getDay()}` : `${d.getMinutes()} ${d.getHours()} * * *`,
+		pickedLabel: weekly ? "7d" : "1d",
+		rounded: totalMinutes !== (weekly ? WEEK_MINUTES : DAY_MINUTES),
+	};
+}
+
 /**
  * Convert a `/loop <interval> <prompt>` interval token (`s`, `m`, `h`, `d`) into a 5-field cron expression.
- * Seconds round up to whole minutes; non-clean steps round to the nearest clean cron step.
+ * Seconds round up to whole minutes; non-clean steps round to the nearest clean cron step; day-or-longer
+ * intervals round to the nearest of daily or weekly at the current local time.
  */
 export function intervalToCron(
 	token: string,
@@ -239,16 +302,10 @@ export function intervalToCron(
 	}
 
 	if (unit === "m") {
+		if (n >= DAY_MINUTES) return dayOrWeekCron(n, nowMs);
 		if (n > 60) {
 			const hours = nearestOf(Math.max(1, Math.round(n / 60)), CLEAN_HOUR_STEPS);
-			if (hours === 24) {
-				const d = new Date(nowMs);
-				return {
-					cron: `${d.getMinutes()} ${d.getHours()} * * *`,
-					pickedLabel: "1d",
-					rounded: n !== 1440,
-				};
-			}
+			if (hours === 24) return dayOrWeekCron(n, nowMs);
 			return {
 				cron: hours === 1 ? "0 * * * *" : `0 */${hours} * * *`,
 				pickedLabel: `${hours}h`,
@@ -265,24 +322,9 @@ export function intervalToCron(
 	}
 
 	if (unit === "h") {
-		if (n >= 24) {
-			const days = Math.min(31, Math.max(1, Math.round(n / 24)));
-			const d = new Date(nowMs);
-			const cron =
-				days === 1
-					? `${d.getMinutes()} ${d.getHours()} * * *`
-					: `${d.getMinutes()} ${d.getHours()} */${days} * *`;
-			return { cron, pickedLabel: `${days}d`, rounded: n !== days * 24 };
-		}
+		if (n >= 24) return dayOrWeekCron(n * 60, nowMs);
 		const picked = nearestOf(n, CLEAN_HOUR_STEPS);
-		if (picked === 24) {
-			const d = new Date(nowMs);
-			return {
-				cron: `${d.getMinutes()} ${d.getHours()} * * *`,
-				pickedLabel: "1d",
-				rounded: true,
-			};
-		}
+		if (picked === 24) return dayOrWeekCron(n * 60, nowMs);
 		return {
 			cron: picked === 1 ? "0 * * * *" : `0 */${picked} * * *`,
 			pickedLabel: `${picked}h`,
@@ -291,13 +333,7 @@ export function intervalToCron(
 	}
 
 	// unit === "d"
-	const days = Math.min(31, n);
-	const d = new Date(nowMs);
-	const cron =
-		days === 1
-			? `${d.getMinutes()} ${d.getHours()} * * *`
-			: `${d.getMinutes()} ${d.getHours()} */${days} * *`;
-	return { cron, pickedLabel: `${days}d`, rounded: days !== n };
+	return dayOrWeekCron(n * DAY_MINUTES, nowMs);
 }
 
 /** Parse `/loop <interval> <prompt>`. Throws on missing interval or prompt. */
@@ -352,6 +388,37 @@ export function formatCountdown(deltaMs: number): string {
 	const days = Math.floor(totalHours / 24);
 	const remHours = totalHours % 24;
 	return remHours > 0 ? `${days}d${remHours}h` : `${days}d`;
+}
+
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+/**
+ * A short human label for a task's cadence, for the TUI: "every 30m", "hourly", "every 2h", "daily 17:49",
+ * "Mon 09:00", "weekdays 09:00", "once". Falls back to the cron expression itself.
+ */
+export function describeSchedule(task: { readonly cron?: string; readonly recurring?: boolean }): string {
+	if (!task.cron) return "once";
+	const fields = task.cron.trim().split(/\s+/);
+	if (fields.length !== 5) return task.cron;
+	const [min, hour, dom, month, dow] = fields;
+	const isNum = (s: string) => /^\d+$/.test(s);
+	const step = (s: string) => /^\*\/(\d+)$/.exec(s)?.[1];
+	if (dom !== "*" || month !== "*") return task.cron;
+	if (dow === "*") {
+		if (min === "*" && hour === "*") return "every minute";
+		const minStep = step(min);
+		if (minStep && hour === "*") return minStep === "1" ? "every minute" : `every ${minStep}m`;
+		if (isNum(min) && hour === "*") return min === "0" ? "hourly" : `hourly at :${pad2(Number(min))}`;
+		const hourStep = step(hour);
+		if (isNum(min) && hourStep) return hourStep === "1" ? "hourly" : `every ${hourStep}h`;
+		if (isNum(min) && isNum(hour)) return `daily ${pad2(Number(hour))}:${pad2(Number(min))}`;
+		return task.cron;
+	}
+	if (!isNum(min) || !isNum(hour)) return task.cron;
+	const at = `${pad2(Number(hour))}:${pad2(Number(min))}`;
+	if (dow === "1-5") return `weekdays ${at}`;
+	if (isNum(dow)) return `${WEEKDAY_NAMES[Number(dow) % 7]} ${at}`;
+	return task.cron;
 }
 
 /** Collapse whitespace to one clean preview line. */

@@ -352,6 +352,137 @@ export function parseLoopCommand(args: string, nowMs = Date.now()): ParsedLoopCo
 	return { cron, prompt, intervalInput, pickedLabel, rounded };
 }
 
+export interface ParsedSchedule {
+	/** A 5-field cron expression, or undefined for a relative one-shot `delay`. */
+	readonly cron?: string;
+	readonly delay?: string;
+	readonly recurring: boolean;
+	readonly prompt: string;
+	/** Set when an interval was rounded to a clean cron step: what was written and what was picked. */
+	readonly rounded?: { readonly input: string; readonly picked: string };
+}
+
+type UnitLetter = "s" | "m" | "h" | "d";
+
+const EN_UNIT = String.raw`seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d`;
+const CN_UNIT = String.raw`秒钟?|分钟?|个?小时|个?钟头|天|日`;
+/** What may sit between the schedule and the prompt. */
+const SEP = String.raw`[\s,，:：;；]*`;
+const EN_TIME = String.raw`(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?(?=$|[\s,，:：;；])`;
+const CN_PERIOD = "早上|早晨|上午|中午|下午|傍晚|晚上|今晚|夜里|凌晨";
+const CN_TIME = String.raw`(${CN_PERIOD})?\s*(\d{1,2})\s*(?:[:：](\d{2})|点\s*(?:(半)|(\d{1,2})\s*分?)?|时)`;
+const EN_DAYS: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+const CN_DAYS: Record<string, number> = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+
+const SENTENCE_HINT =
+	'Start with when it runs, e.g. "every 30m check CI", "daily at 9:00 summarize issues", "in 20m remind me …", "每天 9 点 …".';
+
+function unitLetter(unit: string): UnitLetter {
+	const u = unit.toLowerCase();
+	if (/^(s|secs?|seconds?|秒钟?)$/.test(u)) return "s";
+	if (/^(m|mins?|minutes?|分钟?)$/.test(u)) return "m";
+	if (/^(h|hrs?|hours?|个?小时|个?钟头)$/.test(u)) return "h";
+	return "d";
+}
+
+/** A 24-hour clock time from an hour, minutes and an am/pm or Chinese period word. */
+function clockTime(hourText: string, minuteText: string | undefined, period: string | undefined): { h: number; m: number } {
+	let h = Number.parseInt(hourText, 10);
+	const m = minuteText ? Number.parseInt(minuteText, 10) : 0;
+	const p = period?.toLowerCase().replace(/\./g, "");
+	if (p === "am" && h === 12) h = 0;
+	else if (p === "pm" || p === "下午" || p === "傍晚" || p === "晚上" || p === "今晚" || p === "夜里") {
+		if (h < 12) h += 12;
+	} else if (p === "中午" && h < 11) h += 12;
+	if (h > 23 || m > 59 || (p === "am" && h > 12)) throw new Error(`Invalid time "${hourText}${minuteText ? `:${minuteText}` : ""}".`);
+	return { h, m };
+}
+
+function enClock(match: RegExpExecArray, at: number): { h: number; m: number } {
+	return clockTime(match[at], match[at + 1], match[at + 2]);
+}
+
+function cnClock(match: RegExpExecArray, at: number): { h: number; m: number } {
+	const [period, hour, colonMinutes, half, minutes] = match.slice(at, at + 5);
+	return clockTime(hour, colonMinutes ?? (half ? "30" : minutes), period);
+}
+
+function withPrompt(schedule: Omit<ParsedSchedule, "prompt">, rest: string | undefined): ParsedSchedule {
+	const prompt = (rest ?? "").trim();
+	if (!prompt) throw new Error("Add what to run after the schedule, e.g. \"every 30m check CI\".");
+	return { ...schedule, prompt };
+}
+
+function every(amount: string, unit: string, rest: string | undefined, nowMs: number): ParsedSchedule {
+	const input = `${amount}${unitLetter(unit)}`;
+	const { cron, pickedLabel, rounded } = intervalToCron(input, nowMs);
+	return withPrompt({ cron, recurring: true, ...(rounded ? { rounded: { input, picked: pickedLabel } } : {}) }, rest);
+}
+
+function weekly(time: { h: number; m: number }, dow: string, rest: string | undefined): ParsedSchedule {
+	return withPrompt({ cron: `${time.m} ${time.h} * * ${dow}`, recurring: true }, rest);
+}
+
+/** A one-shot at a clock time: today, or tomorrow once that time has passed (or when `tomorrow`). */
+function onceAt(time: { h: number; m: number }, tomorrow: boolean, rest: string | undefined, nowMs: number): ParsedSchedule {
+	const target = new Date(nowMs);
+	target.setHours(time.h, time.m, 0, 0);
+	if (tomorrow || target.getTime() <= nowMs) target.setDate(target.getDate() + 1);
+	return withPrompt({ cron: `${time.m} ${time.h} ${target.getDate()} ${target.getMonth() + 1} *`, recurring: false }, rest);
+}
+
+function oneShotDelay(amount: string, unit: string, rest: string | undefined): ParsedSchedule {
+	const delay = `${amount}${unitLetter(unit)}`;
+	parseDelayMs(delay);
+	return withPrompt({ delay, recurring: false }, rest);
+}
+
+/**
+ * Parse a schedule written as a sentence: the schedule first, then the prompt. Accepts the `/loop` form
+ * ("30m check CI") and common English and Chinese phrasings:
+ * - "every 30 minutes …", "hourly …", "every day …", "每 30 分钟 …", "每小时 …"
+ * - "daily at 9:00 …", "every weekday at 9am …", "every monday at 18:30 …", "weekends at 10 …",
+ *   "每天早上 9 点 …", "工作日 9:30 …", "每周一 10 点 …"
+ * - one-shot: "in 20m …", "at 18:30 …", "tomorrow at 9 …", "20 分钟后 …", "下午 3 点 …", "明天 9 点 …"
+ * Intervals round like `/loop` (`intervalToCron`). Throws with a hint when no schedule or no prompt is found.
+ */
+export function parseScheduleSentence(text: string, nowMs = Date.now()): ParsedSchedule {
+	const t = text.trim().replace(/\s+/g, " ");
+	if (!t) throw new Error(SENTENCE_HINT);
+	const rx = (source: string) => new RegExp(`^${source}${SEP}(.*)$`, "i");
+	let m: RegExpExecArray | null;
+
+	// Clock-time recurring schedules come first so "every day at 9" is not read as "every day".
+	if ((m = rx(String.raw`(?:every ?day|daily|each day)\s+at\s+${EN_TIME}`).exec(t))) return weekly(enClock(m, 1), "*", m[4]);
+	if ((m = rx(String.raw`(?:every weekday|weekdays|on weekdays)\s+at\s+${EN_TIME}`).exec(t))) return weekly(enClock(m, 1), "1-5", m[4]);
+	if ((m = rx(String.raw`(?:every weekend|weekends|on weekends)\s+at\s+${EN_TIME}`).exec(t))) return weekly(enClock(m, 1), "0,6", m[4]);
+	if ((m = rx(String.raw`(?:every |on )?(sun|mon|tue|wed|thu|fri|sat)[a-z]*?(?:day)?(s)?\s+at\s+${EN_TIME}`).exec(t))) {
+		if (/^(every|on) /i.test(t) || m[2]) return weekly(enClock(m, 3), String(EN_DAYS[m[1].toLowerCase()]), m[6]);
+	}
+	if ((m = rx(String.raw`(?:每天|每日|天天)\s*${CN_TIME}`).exec(t))) return weekly(cnClock(m, 1), "*", m[6]);
+	if ((m = rx(String.raw`(?:每个?工作日|工作日|周一[到至]周五)的?\s*${CN_TIME}`).exec(t))) return weekly(cnClock(m, 1), "1-5", m[6]);
+	if ((m = rx(String.raw`(?:每个?周末|周末)的?\s*${CN_TIME}`).exec(t))) return weekly(cnClock(m, 1), "0,6", m[6]);
+	if ((m = rx(String.raw`每个?(?:周|星期|礼拜)([一二三四五六日天])\s*${CN_TIME}`).exec(t))) return weekly(cnClock(m, 2), String(CN_DAYS[m[1]]), m[7]);
+
+	// Intervals.
+	if ((m = rx(String.raw`every\s+(\d+)\s*(${EN_UNIT})\b`).exec(t))) return every(m[1], m[2], m[3], nowMs);
+	if ((m = rx(String.raw`(\d+)(${EN_UNIT})\b`).exec(t))) return every(m[1], m[2], m[3], nowMs);
+	if ((m = rx(String.raw`(?:every|each)\s+(minute|hour|day)\b`).exec(t))) return every("1", m[1], m[2], nowMs);
+	if ((m = rx(String.raw`(hourly|daily)\b`).exec(t))) return every("1", m[1] === "hourly" ? "h" : "d", m[2], nowMs);
+	if ((m = rx(String.raw`每隔?\s*(\d+)\s*(${CN_UNIT})`).exec(t))) return every(m[1], m[2], m[3], nowMs);
+	if ((m = rx(String.raw`每(分钟|小时|天)`).exec(t))) return every("1", m[1], m[2], nowMs);
+
+	// One-shots.
+	if ((m = rx(String.raw`in\s+(\d+)\s*(${EN_UNIT})\b`).exec(t))) return oneShotDelay(m[1], m[2], m[3]);
+	if ((m = rx(String.raw`(\d+)\s*(${CN_UNIT})\s*(?:之后|以后|后)`).exec(t))) return oneShotDelay(m[1], m[2], m[3]);
+	if ((m = rx(String.raw`tomorrow\s+at\s+${EN_TIME}`).exec(t))) return onceAt(enClock(m, 1), true, m[4], nowMs);
+	if ((m = rx(String.raw`(?:today\s+)?at\s+${EN_TIME}`).exec(t))) return onceAt(enClock(m, 1), false, m[4], nowMs);
+	if ((m = rx(String.raw`明天\s*${CN_TIME}`).exec(t))) return onceAt(cnClock(m, 1), true, m[6], nowMs);
+	if ((m = rx(String.raw`(?:今天\s*)?${CN_TIME}`).exec(t))) return onceAt(cnClock(m, 1), false, m[6], nowMs);
+
+	throw new Error(SENTENCE_HINT);
+}
+
 function pad2(n: number): string {
 	return String(n).padStart(2, "0");
 }
@@ -373,6 +504,22 @@ export function formatShortLocalTime(targetMs: number, nowMs: number): string {
 	}
 	return `${pad2(t.getMonth() + 1)}-${pad2(t.getDate())} ${hm}`;
 }
+
+/** A run time for previews: "18:30" today, "Thu 09:30" within the coming week, else "12-24 09:30". */
+export function formatRunTime(targetMs: number, nowMs: number): string {
+	const t = new Date(targetMs);
+	const today = new Date(nowMs);
+	today.setHours(0, 0, 0, 0);
+	const startOfTarget = new Date(targetMs);
+	startOfTarget.setHours(0, 0, 0, 0);
+	const days = Math.round((startOfTarget.getTime() - today.getTime()) / 86_400_000);
+	const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
+	if (days === 0) return hm;
+	if (days > 0 && days < 7) return `${WEEKDAY_NAMES_SHORT[t.getDay()]} ${hm}`;
+	return formatShortLocalTime(targetMs, nowMs);
+}
+
+const WEEKDAY_NAMES_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 /** Human-readable countdown like "45s", "4m12s", "2h15m", "3d4h". */
 export function formatCountdown(deltaMs: number): string {
@@ -397,7 +544,7 @@ const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const
  * "Mon 09:00", "weekdays 09:00", "once". Falls back to the cron expression itself.
  */
 export function describeSchedule(task: { readonly cron?: string; readonly recurring?: boolean }): string {
-	if (!task.cron) return "once";
+	if (!task.cron || task.recurring === false) return "once";
 	const fields = task.cron.trim().split(/\s+/);
 	if (fields.length !== 5) return task.cron;
 	const [min, hour, dom, month, dow] = fields;
@@ -417,6 +564,7 @@ export function describeSchedule(task: { readonly cron?: string; readonly recurr
 	if (!isNum(min) || !isNum(hour)) return task.cron;
 	const at = `${pad2(Number(hour))}:${pad2(Number(min))}`;
 	if (dow === "1-5") return `weekdays ${at}`;
+	if (dow === "0,6" || dow === "6,0") return `weekends ${at}`;
 	if (isNum(dow)) return `${WEEKDAY_NAMES[Number(dow) % 7]} ${at}`;
 	return task.cron;
 }

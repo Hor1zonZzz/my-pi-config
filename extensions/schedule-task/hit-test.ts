@@ -15,7 +15,10 @@ export type OverlayHitAction =
 	| { readonly kind: "delete"; readonly taskId: string }
 	| { readonly kind: "footer-run" }
 	| { readonly kind: "footer-delete" }
-	| { readonly kind: "footer-close" };
+	| { readonly kind: "footer-close" }
+	| { readonly kind: "footer-new" }
+	| { readonly kind: "compose-submit" }
+	| { readonly kind: "compose-cancel" };
 
 export interface OverlayHitRegion {
 	readonly y: number;

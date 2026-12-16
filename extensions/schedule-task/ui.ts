@@ -5,12 +5,16 @@
  * 2. SchedulePanel — the /cron manager. It takes the editor's place like Pi's selectors: border rules above and
  *    below, an accent → cursor, muted secondary text, and a dim key-hint line. Keyboard (↑/↓ or j/k, Enter,
  *    X/d/Delete twice, Esc or q) works everywhere; in fullscreen mode rows and the key hints are also clickable,
- *    a double click runs a task, and the wheel moves the selection.
+ *    a double click runs a task, and the wheel moves the selection. Each row shows the task's latest results
+ *    (✓ ✗ ·) and the line under the list the last one's summary. N opens a one-line composer that creates a task
+ *    from a sentence ("every weekday at 9 …", "每天 9 点 …") with a live preview of when it runs.
  */
 
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
+	type Focusable,
+	Input,
 	isKeyRelease,
 	matchesKey,
 	type TUI,
@@ -19,7 +23,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { firstLinePreview, formatShortLocalTime } from "./cron.ts";
+import { describeSchedule, firstLinePreview, formatRunTime, formatShortLocalTime, parseScheduleSentence } from "./cron.ts";
 import {
 	computeListWindow,
 	hitTestRegions,
@@ -31,8 +35,8 @@ import {
 	resolveClickAction,
 	resolveSelection,
 } from "./hit-test.ts";
-import { spread, taskRow, taskRowColumns, whenLabel } from "./render.ts";
-import type { ScheduledTask } from "./scheduler.ts";
+import { runMark, spread, taskRow, taskRowColumns, whenLabel } from "./render.ts";
+import { plannedRuns, type RunResult, type ScheduledTask } from "./scheduler.ts";
 
 const TICK_MS = 1000;
 const KEY_NAMES: Record<string, string> = { escape: "Esc", enter: "Enter", return: "Enter", up: "↑", down: "↓", delete: "Del" };
@@ -56,6 +60,8 @@ export interface ScheduleWidgetSource {
 	list(): ScheduledTask[];
 	isPending(id: string): boolean;
 	pendingCount(): number;
+	/** The most recent result that needs a look (✗), while it is its task's latest. */
+	attention(): { prompt: string; summary: string } | undefined;
 	onOpenPanel(): void;
 }
 
@@ -91,7 +97,8 @@ export class ScheduleWidgetBar implements Component {
 		const tasks = this.source.list();
 		if (tasks.length === 0) return "empty";
 		const next = tasks[0];
-		return `${tasks.length}:${this.source.pendingCount()}:${next.id}:${whenLabel(next, this.source.isPending(next.id), now).text}:${this.pressed}`;
+		const attention = this.source.attention();
+		return `${tasks.length}:${this.source.pendingCount()}:${next.id}:${whenLabel(next, this.source.isPending(next.id), now).text}:${this.pressed}:${attention?.summary ?? ""}`;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -137,11 +144,21 @@ export class ScheduleWidgetBar implements Component {
 		const queuedText = queued > 0 ? th.fg("warning", `${queued} queued`) + th.fg("dim", " · ") : "";
 		const head = th.fg(tone, "◷ ");
 		const whenText = ` ${th.fg(when.tone === "warning" ? "warning" : "dim", when.text)}`;
-		// The next task's prompt matters most: the right side shrinks before the prompt does.
-		const rights = [`${tasks.length} scheduled · /cron`, `${tasks.length} · /cron`, ""];
+		// The next task's prompt matters most: the right side shrinks before the prompt does. A result that needs a
+		// look shows first, as its summary, then as a bare mark.
+		const attention = this.source.attention();
+		const flag = (text: string) => (attention ? th.fg("error", text) + th.fg("dim", " · ") : "");
+		const reason = attention ? firstLinePreview(attention.summary || attention.prompt, 32) : "";
+		const rights: [string, string][] = [
+			[flag(`✗ ${reason}`), `${tasks.length} scheduled · /cron`],
+			[flag("✗"), `${tasks.length} scheduled · /cron`],
+			[flag("✗"), `${tasks.length} · /cron`],
+			[flag("✗"), "/cron"],
+			["", ""],
+		];
 		let line = "";
-		for (const label of rights) {
-			const right = label ? queuedText + th.fg(tone, label) : "";
+		for (const [lead, label] of rights) {
+			const right = label ? lead + queuedText + th.fg(tone, label) : "";
 			const budget = w - visibleWidth(head) - visibleWidth(whenText) - visibleWidth(right) - 2;
 			if (budget < 12 && label) continue;
 			const prompt = th.fg("muted", firstLinePreview(next.prompt, Math.max(4, budget)));
@@ -167,16 +184,23 @@ export class ScheduleWidgetBar implements Component {
 
 export type SchedulePanelResult = { readonly action: "run"; readonly id: string } | undefined;
 
+export type CreateTaskOutcome =
+	| { readonly ok: true; readonly task: ScheduledTask; readonly rounded?: { readonly input: string; readonly picked: string } }
+	| { readonly ok: false; readonly error: string };
+
 export interface SchedulePanelActions {
 	list(): ScheduledTask[];
 	isPending(id: string): boolean;
+	history(id: string): RunResult[];
 	deleteTask(id: string): boolean;
+	/** Create a task from a sentence such as "every weekday at 9 post the standup summary". */
+	createTask(text: string): CreateTaskOutcome;
 }
 
 type Notice = { readonly text: string; readonly tone: "success" | "warning" };
 
 /** The /cron manager, shown in the editor's place like Pi's built-in selectors. */
-export class SchedulePanel implements Component {
+export class SchedulePanel implements Component, Focusable {
 	private readonly tui: TUI;
 	private readonly theme: Theme;
 	private readonly keybindings: KeybindingsManager;
@@ -194,6 +218,12 @@ export class SchedulePanel implements Component {
 	private pressedAction?: OverlayHitAction;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	/** `compose` while the one-line composer for a new task is open. */
+	private mode: "list" | "compose" = "list";
+	private readonly input: Input;
+	/** Why the last Enter in the composer created nothing; cleared by the next edit. */
+	private submitError: string | undefined;
+	private hasFocus = false;
 
 	constructor(
 		tui: TUI,
@@ -207,10 +237,61 @@ export class SchedulePanel implements Component {
 		this.keybindings = keybindings;
 		this.actions = actions;
 		this.done = done;
+		this.input = new Input({
+			prompt: "› ",
+			placeholder: "every 30m check CI · daily at 9:00 summarize issues · 每天 9 点 …",
+			placeholderStyle: (text) => theme.fg("dim", text),
+		});
 		this.timer = setInterval(() => {
 			this.invalidate();
 			this.tui.requestRender();
 		}, TICK_MS);
+	}
+
+	/** Focusable: the TUI sets this; the composer's Input needs it to place the IME candidate window. */
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		this.input.focused = value && this.mode === "compose";
+	}
+
+	private openComposer(): void {
+		this.mode = "compose";
+		this.armedId = undefined;
+		this.notice = undefined;
+		this.submitError = undefined;
+		this.input.setValue("");
+		this.input.focused = this.hasFocus;
+		this.refresh();
+	}
+
+	private closeComposer(): void {
+		this.mode = "list";
+		this.submitError = undefined;
+		this.input.focused = false;
+		this.refresh();
+	}
+
+	private submitComposer(): void {
+		const text = this.input.getValue().trim();
+		if (!text) return;
+		const outcome = this.actions.createTask(text);
+		if (!outcome.ok) {
+			this.submitError = outcome.error;
+			this.refresh();
+			return;
+		}
+		const { task, rounded } = outcome;
+		const roundNote = rounded ? ` (${rounded.input} rounded to ${rounded.picked})` : "";
+		this.notice = {
+			text: `Scheduled ${describeSchedule(task)}${roundNote} · next ${formatRunTime(task.nextRunAt, Date.now())}`,
+			tone: "success",
+		};
+		this.selectedId = task.id;
+		this.closeComposer();
 	}
 
 	private close(result: SchedulePanelResult = undefined): void {
@@ -286,7 +367,18 @@ export class SchedulePanel implements Component {
 
 	private executeAction(action: OverlayHitAction, clickCount = 1): void {
 		const tasks = this.actions.list();
+		if (this.mode === "compose") {
+			if (action.kind === "compose-submit") this.submitComposer();
+			else if (action.kind === "compose-cancel") this.closeComposer();
+			return;
+		}
 		switch (action.kind) {
+			case "compose-submit":
+			case "compose-cancel":
+				return;
+			case "footer-new":
+				this.openComposer();
+				return;
 			case "close":
 			case "footer-close":
 				this.close(undefined);
@@ -322,7 +414,7 @@ export class SchedulePanel implements Component {
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		const tasks = this.actions.list();
 		if (event.type === "wheel" && event.wheelDelta) {
-			if (tasks.length === 0) return { handled: true, render: false };
+			if (tasks.length === 0 || this.mode === "compose") return { handled: true, render: false };
 			const current = this.resolveSelectedRow(tasks);
 			const next = moveSelection(current, event.wheelDelta < 0 ? -1 : 1, tasks.length, false);
 			if (next === current) return { handled: true, render: false };
@@ -348,9 +440,28 @@ export class SchedulePanel implements Component {
 	handleInput(data: string): void {
 		// The panel opens on the Enter that submits /cron; its key release (Kitty keyboard protocol) must not run a task.
 		if (isKeyRelease(data)) return;
+		// In the composer every key edits the sentence: Esc goes back to the list and Enter creates the task.
+		if (this.mode === "compose") {
+			if (this.keybindings.matches(data, "tui.select.cancel")) {
+				this.closeComposer();
+				return;
+			}
+			if (this.keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+				this.submitComposer();
+				return;
+			}
+			this.input.handleInput(data);
+			this.submitError = undefined;
+			this.refresh();
+			return;
+		}
 		const tasks = this.actions.list();
 		if (this.keybindings.matches(data, "tui.select.cancel") || data === "q" || data === "Q") {
 			this.close(undefined);
+			return;
+		}
+		if (data === "n" || data === "N") {
+			this.openComposer();
 			return;
 		}
 		if (tasks.length === 0) return;
@@ -392,6 +503,13 @@ export class SchedulePanel implements Component {
 		if (this.armedId === task.id) {
 			return `   ${th.fg("warning", "Press X again to delete this task")}`;
 		}
+		const history = this.actions.history(task.id);
+		const last = history[history.length - 1];
+		if (last) {
+			const summary = last.summary ? ` ${th.fg(last.status === "ok" ? "muted" : "text", last.summary)}` : "";
+			const meta = th.fg("dim", ` · #${task.id} · ${task.cron ?? `once, ${task.delaySpec ?? "delay"}`} · ran ${task.runCount}×`);
+			return `   ${runMark(th, last.status)} ${th.fg("dim", formatShortLocalTime(last.at, now))}${summary}${meta}`;
+		}
 		const bits = [
 			`#${task.id}`,
 			task.cron ? (task.cacheAligned5m ? `${task.cron} · 4m45s after the last request` : task.cron) : `once, ${task.delaySpec ?? "delay"}`,
@@ -399,6 +517,41 @@ export class SchedulePanel implements Component {
 			task.recurring ? `expires ${formatShortLocalTime(task.expiresAt, now)}` : "removed after it runs",
 		];
 		return `   ${th.fg("muted", bits.join(" · "))}`;
+	}
+
+	/** Key hints, dim like Pi's selectors; each hint with an action is also clickable. */
+	private pushHints(lines: string[], regions: OverlayHitRegion[], hints: { label: string; action?: OverlayHitAction }[]): void {
+		const th = this.theme;
+		const y = lines.length;
+		let x = 3;
+		let line = "   ";
+		hints.forEach((hint, index) => {
+			if (index > 0) {
+				line += th.fg("dim", " · ");
+				x += 3;
+			}
+			if (hint.action) regions.push({ y, xStart: x, xEnd: x + visibleWidth(hint.label), action: hint.action });
+			line += th.fg("dim", hint.label);
+			x += visibleWidth(hint.label);
+		});
+		lines.push(line);
+	}
+
+	/** Under the composer: when the sentence would run, why it cannot be created, or what to write. */
+	private previewLine(now: number): string {
+		const th = this.theme;
+		if (this.submitError) return `   ${th.fg("error", "✗ ")}${th.fg("warning", this.submitError)}`;
+		const text = this.input.getValue().trim();
+		if (!text) return `   ${th.fg("dim", "Say when it runs, then what to do: in 20m …, at 18:30 …, every weekday at 9 …")}`;
+		try {
+			const parsed = parseScheduleSentence(text, now);
+			const runs = plannedRuns(parsed, now).map((t) => formatRunTime(t, now));
+			const rounded = parsed.rounded ? th.fg("dim", ` (${parsed.rounded.input} → ${parsed.rounded.picked})`) : "";
+			const spec = th.fg("dim", ` · ${parsed.cron ?? `in ${parsed.delay}`}`);
+			return `   ${th.fg("success", "✓ ")}${th.fg("accent", describeSchedule(parsed))}${rounded}${th.fg("muted", ` · next ${runs.join(", ")}`)}${spec}`;
+		} catch (err) {
+			return `   ${th.fg("dim", err instanceof Error ? err.message : String(err))}`;
+		}
 	}
 
 	render(width: number): string[] {
@@ -420,54 +573,58 @@ export class SchedulePanel implements Component {
 		};
 
 		lines.push(border);
+		const composing = this.mode === "compose";
 		const count = tasks.length > 0 ? th.fg("muted", ` · ${tasks.length} scheduled`) : "";
 		const position = tasks.length > maxVisible ? th.fg("muted", `(${selectedRow + 1}/${tasks.length}) `) : "";
-		lines.push(spread(`   ${th.bold("Scheduled tasks")}${count}`, position, w));
+		const title = composing ? `   ${th.bold("New scheduled task")}` : `   ${th.bold("Scheduled tasks")}${count}`;
+		lines.push(spread(title, position, w));
 		blank();
 
 		if (tasks.length === 0) {
 			lines.push(`   ${th.fg("muted", "No scheduled tasks")}`);
-			lines.push(`   ${th.fg("dim", "Use /loop 5m <prompt>, or ask Pi to schedule one")}`);
+			lines.push(`   ${th.fg("dim", composing ? "Tasks run between turns while this session is open" : "Press N to add one, or use /loop 5m <prompt>")}`);
 		} else {
 			const visible = tasks.slice(win.start, win.end);
-			const columns = taskRowColumns(visible, (id) => this.actions.isPending(id), now, w, 3);
+			const history = (id: string) => this.actions.history(id);
+			const columns = taskRowColumns(visible, (id) => this.actions.isPending(id), now, w, 3, history);
 			for (const task of visible) {
-				const selected = task.id === this.selectedId;
+				const selected = !composing && task.id === this.selectedId;
 				const armed = selected && this.armedId === task.id;
 				const prefix = selected ? ` ${th.fg(armed ? "warning" : "accent", "→")} ` : "   ";
-				regions.push({ y: lines.length, xStart: 0, xEnd: w, action: { kind: "row", taskId: task.id } });
-				lines.push(taskRow(th, task, { prefix, selected, pending: this.actions.isPending(task.id), now, width: w, columns }));
+				if (!composing) regions.push({ y: lines.length, xStart: 0, xEnd: w, action: { kind: "row", taskId: task.id } });
+				lines.push(
+					taskRow(th, task, { prefix, selected, pending: this.actions.isPending(task.id), now, width: w, columns, history: history(task.id) }),
+				);
 			}
 		}
 		blank();
-		lines.push(this.detailLine(tasks.find((t) => t.id === this.selectedId), now));
-		blank();
 
-		// Key hints, dim like Pi's selectors; each action is also clickable.
-		const hasTasks = tasks.length > 0;
-		const hints: { label: string; action?: OverlayHitAction }[] = [
-			...(hasTasks
-				? [
-						{ label: `${keyLabel(this.keybindings, "tui.select.confirm", "enter")} to run now`, action: { kind: "footer-run" } as const },
-						{ label: "X to delete", action: { kind: "footer-delete" } as const },
-						{ label: "↑↓ to move" },
-					]
-				: []),
-			{ label: `${keyLabel(this.keybindings, "tui.select.cancel", "escape")} to close`, action: { kind: "footer-close" } as const },
-		];
-		const hintY = lines.length;
-		let x = 3;
-		let hintLine = "   ";
-		hints.forEach((hint, index) => {
-			if (index > 0) {
-				hintLine += th.fg("dim", " · ");
-				x += 3;
+		const confirm = keyLabel(this.keybindings, "tui.select.confirm", "enter");
+		const cancel = keyLabel(this.keybindings, "tui.select.cancel", "escape");
+		if (composing) {
+			this.input.focused = this.hasFocus;
+			for (const line of this.input.render(Math.max(10, w - 3))) lines.push(`   ${line}`);
+			lines.push(this.previewLine(now));
+			// Short terminals keep the panel's height by leaving the hints out: Enter and Esc are the only keys.
+			if (!compact) {
+				this.pushHints(lines, regions, [
+					{ label: `${confirm} to create`, action: { kind: "compose-submit" } },
+					{ label: `${cancel} to go back`, action: { kind: "compose-cancel" } },
+				]);
 			}
-			if (hint.action) regions.push({ y: hintY, xStart: x, xEnd: x + visibleWidth(hint.label), action: hint.action });
-			hintLine += th.fg("dim", hint.label);
-			x += visibleWidth(hint.label);
-		});
-		lines.push(hintLine);
+		} else {
+			lines.push(this.detailLine(tasks.find((t) => t.id === this.selectedId), now));
+			blank();
+			const hasTasks = tasks.length > 0;
+			this.pushHints(lines, regions, [
+				...(hasTasks ? [{ label: `${confirm} to run now`, action: { kind: "footer-run" } as const }] : []),
+				{ label: "N to add", action: { kind: "footer-new" } },
+				...(hasTasks
+					? [{ label: "X to delete", action: { kind: "footer-delete" } as const }, { label: "↑↓ to move" }]
+					: []),
+				{ label: `${cancel} to close`, action: { kind: "footer-close" } },
+			]);
+		}
 		lines.push(border);
 
 		this.hitRegions = regions;

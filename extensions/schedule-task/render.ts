@@ -8,12 +8,23 @@
 import type { MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { describeSchedule, firstLinePreview, formatCountdown, formatLocalDateTime, formatShortLocalTime } from "./cron.ts";
-import type { ScheduledTask } from "./scheduler.ts";
+import type { RunResult, RunStatus, ScheduledTask } from "./scheduler.ts";
 
 /** Beyond this, a row shows the clock time of the next run instead of a countdown. */
 const COUNTDOWN_LIMIT_MS = 6 * 60 * 60 * 1000;
 /** Narrower than this, task rows drop their cadence column. */
 const CADENCE_MIN_WIDTH = 56;
+/** Narrower than this, task rows drop their result column. */
+const HISTORY_MIN_WIDTH = 64;
+/** Results a row shows. */
+const HISTORY_MARKS = 6;
+
+/** One result as a mark: ✓ ok, ✗ attention or failed request, · stopped with Escape. */
+export function runMark(theme: Theme, status: RunStatus): string {
+	if (status === "ok") return theme.fg("success", "✓");
+	if (status === "aborted") return theme.fg("dim", "·");
+	return theme.fg("error", "✗");
+}
 
 class ClippedLines implements Component {
 	private readonly build: (width: number) => string[];
@@ -47,6 +58,8 @@ export interface TaskRowColumns {
 	readonly prompt: number;
 	/** Width of the cadence column, or 0 to leave it out. */
 	readonly cadence: number;
+	/** Width of the result column (one cell per mark), or 0 to leave it out. */
+	readonly history: number;
 	readonly when: number;
 }
 
@@ -63,31 +76,46 @@ export function taskRowColumns(
 	now: number,
 	width: number,
 	indent = 2,
+	history?: (id: string) => readonly RunResult[],
 ): TaskRowColumns {
 	const cadence = width >= CADENCE_MIN_WIDTH ? Math.min(16, Math.max(0, ...tasks.map((t) => visibleWidth(describeSchedule(t))))) : 0;
+	const marks = history && width >= HISTORY_MIN_WIDTH ? Math.min(HISTORY_MARKS, Math.max(0, ...tasks.map((t) => history(t.id).length))) : 0;
 	const when = Math.min(14, Math.max(0, ...tasks.map((t) => visibleWidth(whenLabel(t, pending(t.id), now).text))));
-	const room = width - indent - (cadence > 0 ? cadence + GAP : 0) - when - GAP - 1;
+	const room = width - indent - (cadence > 0 ? cadence + GAP : 0) - (marks > 0 ? marks + GAP : 0) - when - GAP - 1;
 	const longest = Math.max(8, ...tasks.map((t) => visibleWidth(firstLinePreview(t.prompt, 500))));
-	return { prompt: Math.max(8, Math.min(longest, room)), cadence, when };
+	return { prompt: Math.max(8, Math.min(longest, room)), cadence, history: marks, when };
 }
 
 /**
- * One task as a list row: `prefix` (cursor or indent), the prompt, then the cadence and the next run right-aligned.
- * `selected` paints the prompt in the accent colour, as Pi's selectors do.
+ * One task as a list row: `prefix` (cursor or indent), the prompt, then the cadence, the latest results (newest
+ * last) and the next run. `selected` paints the prompt in the accent colour, as Pi's selectors do.
  */
 export function taskRow(
 	theme: Theme,
 	task: ScheduledTask,
-	options: { prefix: string; selected: boolean; pending: boolean; now: number; width: number; columns: TaskRowColumns },
+	options: {
+		prefix: string;
+		selected: boolean;
+		pending: boolean;
+		now: number;
+		width: number;
+		columns: TaskRowColumns;
+		history?: readonly RunResult[];
+	},
 ): string {
 	const { prefix, selected, pending, now, width, columns } = options;
+	const recent = columns.history > 0 ? (options.history ?? []).slice(-columns.history) : [];
+	const historyText =
+		columns.history > 0
+			? `${" ".repeat(columns.history - recent.length)}${recent.map((r) => runMark(theme, r.status)).join("")}${" ".repeat(GAP)}`
+			: "";
 	const when = whenLabel(task, pending, now);
 	const whenText = theme.fg(when.tone, when.text.padStart(columns.when));
 	const cadenceText = columns.cadence > 0 ? `${theme.fg("muted", describeSchedule(task).padEnd(columns.cadence).slice(0, columns.cadence))}${" ".repeat(GAP)}` : "";
 	const preview = firstLinePreview(task.prompt, columns.prompt);
 	const prompt = selected ? theme.fg("accent", preview) : theme.fg("text", preview);
 	const pad = " ".repeat(Math.max(0, columns.prompt - visibleWidth(preview)) + GAP);
-	return truncateToWidth(`${prefix}${prompt}${pad}${cadenceText}${whenText}`, width);
+	return truncateToWidth(`${prefix}${prompt}${pad}${cadenceText}${historyText}${whenText}`, width);
 }
 
 export interface CronCreateDetails {
@@ -119,6 +147,8 @@ export interface ScheduledMessageDetails {
 	readonly trigger: "scheduled" | "manual";
 	readonly finalFire: boolean;
 	readonly firedAt: number;
+	/** How the task's previous run ended, when it has one. */
+	readonly previous?: RunStatus;
 }
 
 function toolTitle(theme: Theme, name: string): string {
@@ -232,7 +262,8 @@ export const scheduledTaskMessageRenderer: MessageRenderer = (message, options, 
 
 	box.addChild(
 		new ClippedLines((width) => {
-			const lines = [spread(`${label("◷ Scheduled task")}${theme.fg("muted", ` · ${cadence} · ${tag}`)}`, theme.fg("dim", time), width)];
+			const previous = details.previous ? `${theme.fg("muted", " · last ")}${runMark(theme, details.previous)}` : "";
+			const lines = [spread(`${label("◷ Scheduled task")}${theme.fg("muted", ` · ${cadence} · ${tag}`)}${previous}`, theme.fg("dim", time), width)];
 			if (options.expanded) {
 				const raw = typeof message.content === "string" ? message.content : details.prompt;
 				for (const line of raw.split("\n")) lines.push(theme.fg("customMessageText", line));

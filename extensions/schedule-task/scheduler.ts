@@ -28,6 +28,29 @@ export const FIVE_MIN_CACHE_MS = 285_000;
 export const CACHE_WARM_SUPPRESS_WINDOW_MS = 35_000;
 export const SCHEDULE_ENTRY_TYPE = "schedule-task-event";
 export const SCHEDULE_MESSAGE_TYPE = "schedule-task";
+/** Results kept per task. */
+export const MAX_RUN_HISTORY = 8;
+/** Longest one-line summary kept per result. */
+export const MAX_SUMMARY_CHARS = 80;
+
+/**
+ * How a task's run ended: `ok` (the reply began with OK, or had no marker), `attention` (the reply began with
+ * ATTENTION), `error` (the model request failed), `aborted` (stopped with Escape).
+ */
+export type RunStatus = "ok" | "attention" | "error" | "aborted";
+
+export interface RunResult {
+	readonly at: number;
+	readonly status: RunStatus;
+	readonly summary: string;
+}
+
+/** The parts of the run's last assistant message that decide its result. */
+export interface RunReply {
+	readonly text?: string;
+	readonly stopReason?: string;
+	readonly errorMessage?: string;
+}
 
 export interface ScheduledTask {
 	readonly id: string;
@@ -57,6 +80,12 @@ export type ScheduleEntryEvent =
 			readonly originSessionId: string;
 			readonly id: string;
 			readonly reason: DeleteReason;
+	  }
+	| {
+			readonly op: "result";
+			readonly originSessionId: string;
+			readonly id: string;
+			readonly result: RunResult;
 	  };
 
 export interface CreateTaskInput {
@@ -108,6 +137,13 @@ function parseEntryEvent(raw: unknown): ScheduleEntryEvent | undefined {
 			return { op: "delete", originSessionId: raw.originSessionId, id: raw.id, reason };
 		}
 		return undefined;
+	}
+	if (raw.op === "result" && typeof raw.id === "string" && isRecord(raw.result)) {
+		const r = raw.result;
+		const status = r.status;
+		if (typeof r.at !== "number" || typeof r.summary !== "string") return undefined;
+		if (status !== "ok" && status !== "attention" && status !== "error" && status !== "aborted") return undefined;
+		return { op: "result", originSessionId: raw.originSessionId, id: raw.id, result: { at: r.at, status, summary: r.summary } };
 	}
 	if (raw.op === "create" && isRecord(raw.task)) {
 		const t = raw.task;
@@ -166,6 +202,13 @@ export function reconstructTasksFromBranch(
 			live.set(event.task.id, { ...event.task });
 		} else if (event.op === "delete") {
 			live.delete(event.id);
+		} else if (event.op === "result") {
+			// Runs are journaled only as results: count them so a restored task keeps its run count.
+			const task = live.get(event.id);
+			if (task) {
+				task.runCount += 1;
+				task.lastRunAt = event.result.at;
+			}
 		}
 	}
 
@@ -197,6 +240,80 @@ export function reconstructTasksFromBranch(
 	return restored.sort((a, b) => a.nextRunAt - b.nextRunAt);
 }
 
+/** Each task's latest results (oldest first, at most `MAX_RUN_HISTORY`) from a session branch. */
+export function reconstructHistoryFromBranch(
+	branchEntries: readonly SessionBranchEntryLike[],
+	currentSessionId: string,
+): Map<string, RunResult[]> {
+	const histories = new Map<string, RunResult[]>();
+	for (const entry of branchEntries) {
+		if (entry.type !== "custom" || entry.customType !== SCHEDULE_ENTRY_TYPE) continue;
+		const event = parseEntryEvent(entry.data);
+		if (!event || event.originSessionId !== currentSessionId) continue;
+		if (event.op === "delete") histories.delete(event.id);
+		if (event.op !== "result") continue;
+		const list = histories.get(event.id) ?? [];
+		list.push(event.result);
+		histories.set(event.id, list.slice(-MAX_RUN_HISTORY));
+	}
+	return histories;
+}
+
+const MARKER = /^[\s*_`#>-]*(ok|attention)\b[\s*_`:：.,，;—–-]*/i;
+
+function cleanLine(line: string): string {
+	return line.replace(/\*\*|__|`/g, "").replace(/^[\s#>*-]+/, "").replace(/\s+/g, " ").trim();
+}
+
+function summaryOf(text: string): string {
+	return text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS - 1)}…` : text;
+}
+
+/**
+ * Classify a scheduled run from its last assistant message. The firing message asks the model to begin its reply
+ * with `OK` or `ATTENTION: <reason>`; a reply without either counts as ok. The summary is the rest of that first
+ * line (or the next non-empty line), one line of at most `MAX_SUMMARY_CHARS`.
+ */
+export function classifyRunReply(reply: RunReply | undefined, aborted: boolean): { status: RunStatus; summary: string } {
+	if (aborted || reply?.stopReason === "aborted") return { status: "aborted", summary: "Stopped before it finished" };
+	if (reply?.stopReason === "error") {
+		const message = (reply.errorMessage ?? "").split("\n").map(cleanLine).find(Boolean);
+		return { status: "error", summary: summaryOf(message || "The model request failed") };
+	}
+	const lines = (reply?.text ?? "").split("\n").filter((line) => cleanLine(line));
+	if (lines.length === 0) return { status: "ok", summary: "" };
+	const marker = MARKER.exec(lines[0]);
+	const status: RunStatus = marker?.[1].toLowerCase() === "attention" ? "attention" : "ok";
+	const first = cleanLine(marker ? lines[0].slice(marker[0].length) : lines[0]);
+	const summary = first || (lines[1] ? cleanLine(lines[1]) : "");
+	return { status, summary: summaryOf(summary) };
+}
+
+/**
+ * When a new task's next runs would be: `count` times for a recurring cron, one for a one-shot. An every-5-minute
+ * task first runs 4m45s from now (later runs follow each run's last request, so only the first is shown).
+ */
+export function plannedRuns(input: CreateTaskInput, now: number, count = 3): number[] {
+	if (input.delay?.trim()) return [now + parseDelayMs(input.delay)];
+	if (!input.cron?.trim()) return [];
+	const parsed = parseCron(input.cron);
+	const recurring = input.recurring ?? true;
+	const first = firstRunAt(parsed, recurring, now);
+	if (first === undefined) return [];
+	const runs = [first];
+	if (!recurring || (recurring && isEveryFiveMinutes(parsed.expr))) return runs;
+	while (runs.length < count) {
+		const next = nextCronMatch(parsed, runs[runs.length - 1]);
+		if (next === undefined) break;
+		runs.push(next);
+	}
+	return runs;
+}
+
+function firstRunAt(parsed: ParsedCron, recurring: boolean, now: number): number | undefined {
+	return recurring && isEveryFiveMinutes(parsed.expr) ? now + FIVE_MIN_CACHE_MS : nextCronMatch(parsed, now);
+}
+
 export class ScheduleManager {
 	private readonly nowFn: () => number;
 	private readonly idGen: () => string;
@@ -206,6 +323,10 @@ export class ScheduleManager {
 	private readonly pendingDue = new Map<string, "scheduled" | "manual">();
 	/** IDs of `cacheAligned5m` tasks delivered in the active turn, to re-anchor when it settles. */
 	private readonly active5mTurnIds = new Set<string>();
+	/** Each task's latest results, oldest first. */
+	private readonly histories = new Map<string, RunResult[]>();
+	/** Tasks delivered since the last recorded run: the next settled run is theirs. */
+	private readonly inFlight = new Set<string>();
 
 	constructor(options: { now?: () => number; idGen?: () => string } = {}) {
 		this.nowFn = options.now ?? (() => Date.now());
@@ -230,16 +351,51 @@ export class ScheduleManager {
 		this.tasks.clear();
 		this.pendingDue.clear();
 		this.active5mTurnIds.clear();
+		this.histories.clear();
+		this.inFlight.clear();
 	}
 
-	/** Load reconstructed tasks from `reconstructTasksFromBranch`. */
-	loadRestored(sessionId: string, restored: readonly ScheduledTask[]): void {
+	/** Load reconstructed tasks from `reconstructTasksFromBranch` and their results from `reconstructHistoryFromBranch`. */
+	loadRestored(sessionId: string, restored: readonly ScheduledTask[], histories?: ReadonlyMap<string, readonly RunResult[]>): void {
 		this.reset(sessionId);
 		for (const task of restored) {
 			if (this.tasks.size >= MAX_TASKS) break;
 			const parsed = task.cron ? parseCron(task.cron) : undefined;
 			this.tasks.set(task.id, { task: { ...task }, parsed });
+			const history = histories?.get(task.id);
+			if (history?.length) this.histories.set(task.id, history.slice(-MAX_RUN_HISTORY));
 		}
+	}
+
+	/** A task's latest results, oldest first. */
+	history(id: string): RunResult[] {
+		return [...(this.histories.get(id) ?? [])];
+	}
+
+	lastResult(id: string): RunResult | undefined {
+		const list = this.histories.get(id);
+		return list?.[list.length - 1];
+	}
+
+	/** Tasks delivered whose run has not been recorded yet. */
+	get inFlightCount(): number {
+		return this.inFlight.size;
+	}
+
+	/**
+	 * Record how the run that served the delivered tasks ended, for each of them still scheduled (a one-shot is
+	 * gone once it fires). Returns the journal events to persist.
+	 */
+	recordRunResult(result: { status: RunStatus; summary: string }, now = this.nowFn()): ScheduleEntryEvent[] {
+		const events: ScheduleEntryEvent[] = [];
+		for (const id of this.inFlight) {
+			if (!this.tasks.has(id)) continue;
+			const entry: RunResult = { at: now, status: result.status, summary: result.summary };
+			this.histories.set(id, [...(this.histories.get(id) ?? []), entry].slice(-MAX_RUN_HISTORY));
+			events.push({ op: "result", originSessionId: this.sessionId, id, result: entry });
+		}
+		this.inFlight.clear();
+		return events;
 	}
 
 	/** Create a new scheduled task and return both the task and the journal event to persist. */
@@ -298,7 +454,7 @@ export class ScheduleManager {
 		const parsed = parseCron(input.cron!);
 		const recurring = input.recurring ?? true;
 		const cacheAligned5m = recurring && isEveryFiveMinutes(parsed.expr);
-		const nextRunAt = cacheAligned5m ? now + FIVE_MIN_CACHE_MS : nextCronMatch(parsed, now);
+		const nextRunAt = firstRunAt(parsed, recurring, now);
 		if (nextRunAt === undefined) {
 			throw new Error(`Cron expression "${parsed.expr}" does not match any date in the next 4 years.`);
 		}
@@ -330,6 +486,8 @@ export class ScheduleManager {
 		this.tasks.delete(trimmed);
 		this.pendingDue.delete(trimmed);
 		this.active5mTurnIds.delete(trimmed);
+		this.histories.delete(trimmed);
+		this.inFlight.delete(trimmed);
 		return {
 			task: { ...entry.task },
 			event: { op: "delete", originSessionId: this.sessionId, id: trimmed, reason },
@@ -429,6 +587,7 @@ export class ScheduleManager {
 			const isExpiredFinal = Boolean(entry.expiringFinal);
 			const finalFire = isOneShot || isExpiredFinal;
 
+			this.inFlight.add(id);
 			deliveries.push({
 				task: { ...task },
 				trigger,
@@ -514,6 +673,6 @@ export function buildScheduledMessageContent(delivery: DueDelivery): string {
 		"",
 		task.prompt,
 		"",
-		"If everything is normal and nothing needs attention, reply concisely in one line.",
+		"Begin your reply with `OK` and one short line when everything is normal, or with `ATTENTION:` and the reason when something needs the user's attention.",
 	].join("\n");
 }

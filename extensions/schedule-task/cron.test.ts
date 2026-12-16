@@ -9,6 +9,8 @@ import {
 	parseCron,
 	parseDelayMs,
 	parseLoopCommand,
+	parseScheduleSentence,
+	formatRunTime,
 } from "./cron.ts";
 
 test("parseCron validates 5-field expressions and rejects invalid tokens", () => {
@@ -237,6 +239,70 @@ test("describeSchedule gives short human labels and falls back to the expression
 	assert.equal(describeSchedule({ cron: "0 9 * * 1" }), "Mon 09:00");
 	assert.equal(describeSchedule({ cron: "0 9 * * 7" }), "Sun 09:00");
 	assert.equal(describeSchedule({ cron: "30 8 * * 1-5" }), "weekdays 08:30");
+	assert.equal(describeSchedule({ cron: "0 10 * * 0,6" }), "weekends 10:00");
+	assert.equal(describeSchedule({ cron: "30 18 16 12 *", recurring: false }), "once");
 	assert.equal(describeSchedule({ cron: "0 9 1 * *" }), "0 9 1 * *");
 	assert.equal(describeSchedule({ cron: "0 9-17 * * *" }), "0 9-17 * * *");
+});
+
+test("parseScheduleSentence reads the /loop form and English and Chinese schedules", () => {
+	const now = new Date(2026, 11, 16, 18, 0, 0, 0).getTime(); // Wed 18:00
+	const p = (text: string) => parseScheduleSentence(text, now);
+
+	assert.deepEqual(p("30m check CI"), { cron: "*/30 * * * *", recurring: true, prompt: "check CI" });
+	assert.deepEqual(p("every 7 minutes ping"), {
+		cron: "*/6 * * * *",
+		recurring: true,
+		rounded: { input: "7m", picked: "6m" },
+		prompt: "ping",
+	});
+	assert.equal(p("every 2 hours sync").cron, "0 */2 * * *");
+	assert.equal(p("hourly summarize").cron, "0 * * * *");
+	assert.equal(p("daily at 9:00 summarize issues").cron, "0 9 * * *");
+	assert.equal(p("every weekday at 9am, post the standup").prompt, "post the standup");
+	assert.equal(p("every weekday at 9am post the standup").cron, "0 9 * * 1-5");
+	assert.equal(p("every monday at 6:30pm weekly report").cron, "30 18 * * 1");
+	assert.equal(p("mondays at 9 review").cron, "0 9 * * 1");
+	assert.equal(p("weekends at 10 relax").cron, "0 10 * * 0,6");
+	assert.equal(p("每 30 分钟 检查 CI").cron, "*/30 * * * *");
+	assert.equal(p("每30分钟检查CI").prompt, "检查CI");
+	assert.equal(p("每小时同步一下").cron, "0 * * * *");
+	assert.equal(p("每天早上9点 总结 issue").cron, "0 9 * * *");
+	assert.equal(p("每天9点半检查").cron, "30 9 * * *");
+	assert.equal(p("工作日 9:30 站会总结").cron, "30 9 * * 1-5");
+	assert.equal(p("每周一 10 点 周报").cron, "0 10 * * 1");
+	assert.equal(p("晚上8点 写日报").cron, "0 20 16 12 *");
+});
+
+test("parseScheduleSentence makes one-shots for delays and clock times", () => {
+	const now = new Date(2026, 11, 16, 18, 0, 0, 0).getTime(); // Wed 18:00
+	const p = (text: string) => parseScheduleSentence(text, now);
+
+	assert.deepEqual(p("in 20m remind me to stretch"), { delay: "20m", recurring: false, prompt: "remind me to stretch" });
+	assert.deepEqual(p("20 分钟后 提醒我喝水"), { delay: "20m", recurring: false, prompt: "提醒我喝水" });
+	// Later today, or tomorrow once the time has passed.
+	assert.deepEqual(p("at 18:30 deploy"), { cron: "30 18 16 12 *", recurring: false, prompt: "deploy" });
+	assert.equal(p("at 17:00 deploy").cron, "0 17 17 12 *");
+	assert.equal(p("tomorrow at 9 call Bob").cron, "0 9 17 12 *");
+	assert.equal(p("明天 9 点 打电话").cron, "0 9 17 12 *");
+	assert.equal(p("下午3点 部署").cron, "0 15 17 12 *");
+	assert.equal(describeSchedule(p("at 18:30 deploy")), "once");
+});
+
+test("parseScheduleSentence rejects text without a schedule, a prompt, or a valid time", () => {
+	const now = new Date(2026, 11, 16, 18, 0, 0, 0).getTime();
+	assert.throws(() => parseScheduleSentence("check the CI", now), /Start with when it runs/);
+	assert.throws(() => parseScheduleSentence("", now), /Start with when it runs/);
+	assert.throws(() => parseScheduleSentence("every 30m", now), /Add what to run/);
+	assert.throws(() => parseScheduleSentence("0m x", now), /positive/);
+	assert.throws(() => parseScheduleSentence("at 25:00 x", now), /Invalid time/);
+	assert.throws(() => parseScheduleSentence("in 5s x", now), /too short/);
+});
+
+test("formatRunTime names the weekday within the coming week", () => {
+	const now = new Date(2026, 11, 16, 18, 0, 0, 0).getTime(); // Wed
+	assert.equal(formatRunTime(new Date(2026, 11, 16, 18, 30).getTime(), now), "18:30");
+	assert.equal(formatRunTime(new Date(2026, 11, 17, 9, 30).getTime(), now), "Thu 09:30");
+	assert.equal(formatRunTime(new Date(2026, 11, 22, 9, 0).getTime(), now), "Tue 09:00");
+	assert.equal(formatRunTime(new Date(2026, 11, 23, 9, 0).getTime(), now), "12-23 09:00");
 });

@@ -18,8 +18,8 @@ import {
 	firstLinePreview,
 	formatCountdown,
 	formatLocalDateTime,
-	formatShortLocalTime,
-	parseLoopCommand,
+	formatRunTime,
+	parseScheduleSentence,
 } from "./cron.ts";
 import {
 	type CronCreateDetails,
@@ -36,7 +36,10 @@ import {
 } from "./render.ts";
 import {
 	buildScheduledMessageContent,
+	classifyRunReply,
 	MAX_TASKS,
+	reconstructHistoryFromBranch,
+	type RunReply,
 	SCHEDULE_ENTRY_TYPE,
 	SCHEDULE_MESSAGE_TYPE,
 	type ScheduledTask,
@@ -44,7 +47,7 @@ import {
 	ScheduleManager,
 	reconstructTasksFromBranch,
 } from "./scheduler.ts";
-import { SchedulePanel, type SchedulePanelResult, ScheduleWidgetBar } from "./ui.ts";
+import { type CreateTaskOutcome, SchedulePanel, type SchedulePanelResult, ScheduleWidgetBar } from "./ui.ts";
 
 const WIDGET_KEY = "schedule-task-bar";
 const TICK_INTERVAL_MS = 1000;
@@ -64,6 +67,8 @@ const CronTaskOutputSchema = Type.Object({
 	expiresAt: Type.Number(),
 	runCount: Type.Number(),
 	queued: Type.Boolean(),
+	lastStatus: Type.Optional(Type.String()),
+	lastSummary: Type.Optional(Type.String()),
 });
 
 const CronCreateOutputSchema = Type.Object({
@@ -92,8 +97,9 @@ function isDisabledByEnv(): boolean {
 	return false;
 }
 
-function serializeTask(task: ScheduledTask, queued: boolean) {
+function serializeTask(task: ScheduledTask, queued: boolean, last?: { status: string; summary: string }) {
 	return {
+		...(last ? { lastStatus: last.status, lastSummary: last.summary } : {}),
 		id: task.id,
 		...(task.cron ? { cron: task.cron } : {}),
 		...(task.delaySpec ? { delaySpec: task.delaySpec } : {}),
@@ -123,9 +129,40 @@ export default function (pi: ExtensionAPI) {
 	let sessionActive = false;
 	/** Send time of the active run's latest provider request: Pi's CacheWarmer starts its prompt-cache clock there. */
 	let lastProviderRequestAt: number | undefined;
+	/** The last assistant message of the run serving delivered tasks; recorded as their result when it settles. */
+	let lastReply: RunReply | undefined;
 
 	function persistEvent(event: ScheduleEntryEvent): void {
 		pi.appendEntry(SCHEDULE_ENTRY_TYPE, event);
+	}
+
+	/** The most recent ✗ result that is still its task's latest. */
+	function latestAttention(): { prompt: string; summary: string } | undefined {
+		let found: { prompt: string; summary: string; at: number } | undefined;
+		for (const task of manager.list()) {
+			const last = manager.lastResult(task.id);
+			if (!last || (last.status !== "attention" && last.status !== "error")) continue;
+			if (!found || last.at > found.at) found = { prompt: task.prompt, summary: last.summary, at: last.at };
+		}
+		return found && { prompt: found.prompt, summary: found.summary };
+	}
+
+	/** Create a task from a sentence ("every weekday at 9 …", "30m …", "每天 9 点 …") and persist it. */
+	function createFromSentence(ctx: ExtensionContext, text: string): CreateTaskOutcome {
+		try {
+			const parsed = parseScheduleSentence(text, Date.now());
+			const { task, event } = manager.create({
+				cron: parsed.cron,
+				delay: parsed.delay,
+				prompt: parsed.prompt,
+				recurring: parsed.recurring,
+			});
+			persistEvent(event);
+			syncWidget(ctx);
+			return { ok: true, task, ...(parsed.rounded ? { rounded: parsed.rounded } : {}) };
+		} catch (err) {
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
 	}
 
 	function unmountWidget(ctx?: ExtensionContext): void {
@@ -156,6 +193,7 @@ export default function (pi: ExtensionAPI) {
 						list: () => manager.list(),
 						isPending: (id) => manager.isPending(id),
 						pendingCount: () => manager.pendingCount,
+						attention: () => latestAttention(),
 						onOpenPanel: () => {
 							if (activeCtx) void openCronPanel(activeCtx);
 						},
@@ -203,6 +241,7 @@ export default function (pi: ExtensionAPI) {
 		if (!canDeliverNow(ctx, now)) return;
 
 		const { deliveries, tombstones } = manager.drainPendingForDelivery(now);
+		const previous = deliveries.map((d) => manager.lastResult(d.task.id)?.status);
 		for (const tombstone of tombstones) {
 			persistEvent(tombstone);
 		}
@@ -225,6 +264,7 @@ export default function (pi: ExtensionAPI) {
 				trigger: delivery.trigger,
 				finalFire: delivery.finalFire,
 				firedAt: delivery.firedAt,
+				...(previous[i] ? { previous: previous[i] } : {}),
 			};
 			pi.sendMessage(
 				{
@@ -244,12 +284,9 @@ export default function (pi: ExtensionAPI) {
 	function rebuildFromBranch(ctx: ExtensionContext): void {
 		const sessionId = ctx.sessionManager.getSessionId();
 		boundSessionId = sessionId;
-		const restored = reconstructTasksFromBranch(
-			ctx.sessionManager.getBranch(),
-			sessionId,
-			Date.now(),
-		);
-		manager.loadRestored(sessionId, restored);
+		const branch = ctx.sessionManager.getBranch();
+		const restored = reconstructTasksFromBranch(branch, sessionId, Date.now());
+		manager.loadRestored(sessionId, restored, reconstructHistoryFromBranch(branch, sessionId));
 		syncWidget(ctx);
 	}
 
@@ -285,6 +322,8 @@ export default function (pi: ExtensionAPI) {
 						{
 							list: () => manager.list(),
 							isPending: (id) => manager.isPending(id),
+							history: (id) => manager.history(id),
+							createTask: (text) => createFromSentence(ctx, text),
 							deleteTask: (id) => {
 								const deleted = manager.delete(id, "user");
 								if (!deleted) return false;
@@ -380,12 +419,35 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 
+	// A run can end with several low-level runs (retries, compaction, queued follow-ups); keep the latest reply.
+	pi.on("agent_end", async (event) => {
+		if (!sessionActive || manager.inFlightCount === 0) return;
+		for (let i = event.messages.length - 1; i >= 0; i--) {
+			const message = event.messages[i];
+			if (message.role !== "assistant") continue;
+			const text = message.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			lastReply = { text, stopReason: message.stopReason, errorMessage: message.errorMessage };
+			return;
+		}
+	});
+
 	pi.on("agent_settled", async (event, ctx) => {
 		activeCtx = ctx;
 		const lastRequestAt = lastProviderRequestAt;
 		lastProviderRequestAt = undefined;
+		const reply = lastReply;
+		lastReply = undefined;
 		if (!sessionActive) return;
 		const now = Date.now();
+		// Record the delivered tasks' result before an abort returns early and before tryFlush delivers more.
+		if (manager.inFlightCount > 0) {
+			for (const resultEvent of manager.recordRunResult(classifyRunReply(reply, event.aborted), now)) {
+				persistEvent(resultEvent);
+			}
+		}
 		manager.onTurnSettled(now, lastRequestAt);
 		if (event.aborted) {
 			abortCooldownUntil = now + ABORT_COOLDOWN_MS;
@@ -413,6 +475,7 @@ export default function (pi: ExtensionAPI) {
 		uiPromptDepth = 0;
 		panelOpen = false;
 		lastProviderRequestAt = undefined;
+		lastReply = undefined;
 	});
 
 	// ── Tools ─────────────────────────────────────────────────────────────────
@@ -518,7 +581,9 @@ export default function (pi: ExtensionAPI) {
 								const nextStr = manager.isPending(t.id)
 									? "queued"
 									: `${formatLocalDateTime(t.nextRunAt)} (in ${formatCountdown(t.nextRunAt - now)})`;
-								return `- #${t.id} | ${spec} | ${t.recurring ? "recurring" : "one-shot"} | runs:${t.runCount} | next: ${nextStr} | ${t.prompt}`;
+								const last = manager.lastResult(t.id);
+								const lastStr = last ? ` | last: ${last.status}${last.summary ? ` (${last.summary})` : ""}` : "";
+								return `- #${t.id} | ${spec} | ${t.recurring ? "recurring" : "one-shot"} | runs:${t.runCount} | next: ${nextStr}${lastStr} | ${t.prompt}`;
 							}),
 						].join("\n");
 
@@ -529,7 +594,7 @@ export default function (pi: ExtensionAPI) {
 					count: tasks.length,
 					maxTasks: MAX_TASKS,
 					nowLocal,
-					tasks: tasks.map((t) => serializeTask(t, manager.isPending(t.id))),
+					tasks: tasks.map((t) => serializeTask(t, manager.isPending(t.id), manager.lastResult(t.id))),
 				},
 			};
 		},
@@ -580,7 +645,7 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Commands ──────────────────────────────────────────────────────────────
 	pi.registerCommand("loop", {
-		description: "Schedule a recurring prompt: /loop <interval> <prompt> (e.g. /loop 5m check CI)",
+		description: "Schedule a prompt: /loop <when> <prompt> (e.g. /loop 5m check CI, /loop every weekday at 9 post the standup)",
 		handler: async (args, ctx) => {
 			if (!sessionActive) {
 				ctx.ui.notify("Scheduled tasks are disabled in non-interactive mode.", "warning");
@@ -591,23 +656,17 @@ export default function (pi: ExtensionAPI) {
 				await openCronPanel(ctx);
 				return;
 			}
-			try {
-				const parsed = parseLoopCommand(trimmed, Date.now());
-				const { task, event } = manager.create({
-					cron: parsed.cron,
-					prompt: parsed.prompt,
-					recurring: true,
-				});
-				persistEvent(event);
-				syncWidget(ctx);
-				const roundNote = parsed.rounded ? ` (${parsed.intervalInput} rounded to ${parsed.pickedLabel})` : "";
-				ctx.ui.notify(
-					`Scheduled ${describeSchedule(task)}${roundNote} · next ${formatShortLocalTime(task.nextRunAt, Date.now())} · ${firstLinePreview(task.prompt, 48)}`,
-					"info",
-				);
-			} catch (err) {
-				ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+			const outcome = createFromSentence(ctx, trimmed);
+			if (!outcome.ok) {
+				ctx.ui.notify(outcome.error, "error");
+				return;
 			}
+			const { task, rounded } = outcome;
+			const roundNote = rounded ? ` (${rounded.input} rounded to ${rounded.picked})` : "";
+			ctx.ui.notify(
+				`Scheduled ${describeSchedule(task)}${roundNote} · next ${formatRunTime(task.nextRunAt, Date.now())} · ${firstLinePreview(task.prompt, 48)}`,
+				"info",
+			);
 		},
 	});
 

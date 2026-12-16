@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	buildScheduledMessageContent,
+	classifyRunReply,
 	FIVE_MIN_CACHE_MS,
+	MAX_RUN_HISTORY,
 	MAX_TASKS,
+	plannedRuns,
+	reconstructHistoryFromBranch,
 	reconstructTasksFromBranch,
 	RECURRING_TTL_MS,
 	SCHEDULE_ENTRY_TYPE,
@@ -203,4 +207,102 @@ test("reconstructTasksFromBranch isolates /fork sessions, respects /tree branch,
 	// Resuming sess-A 40 days later: expired recurring task is dropped silently (no zombie fire)
 	const resume40d = t0 + 40 * 24 * 60 * 60_000;
 	assert.equal(reconstructTasksFromBranch(branch, "sess-A", resume40d).length, 0);
+});
+
+test("classifyRunReply reads the OK / ATTENTION marker, failed requests and Escape", () => {
+	assert.deepEqual(classifyRunReply({ text: "OK — all 12 checks passed.", stopReason: "stop" }, false), {
+		status: "ok",
+		summary: "all 12 checks passed.",
+	});
+	assert.deepEqual(classifyRunReply({ text: "**ATTENTION:** gh auth expired\nRun gh auth login.", stopReason: "stop" }, false), {
+		status: "attention",
+		summary: "gh auth expired",
+	});
+	// A bare marker takes the summary from the next line; a reply without a marker counts as ok.
+	assert.deepEqual(classifyRunReply({ text: "ATTENTION\n\n3 checks failed on main", stopReason: "stop" }, false), {
+		status: "attention",
+		summary: "3 checks failed on main",
+	});
+	assert.equal(classifyRunReply({ text: "Okay, nothing new.", stopReason: "stop" }, false).status, "ok");
+	assert.equal(classifyRunReply({ text: "Okay, nothing new.", stopReason: "stop" }, false).summary, "Okay, nothing new.");
+	assert.deepEqual(classifyRunReply({ stopReason: "error", errorMessage: "429 rate limited\nretry later" }, false), {
+		status: "error",
+		summary: "429 rate limited",
+	});
+	assert.equal(classifyRunReply({ text: "OK", stopReason: "stop" }, true).status, "aborted");
+	assert.equal(classifyRunReply(undefined, false).status, "ok");
+	assert.ok(classifyRunReply({ text: `OK ${"x".repeat(200)}`, stopReason: "stop" }, false).summary.length <= 80);
+});
+
+test("a run's result goes to every task it served, is capped, and survives reconstruction", () => {
+	const clock = makeClock(new Date(2026, 5, 10, 14, 0, 0, 0).getTime());
+	const mgr = new ScheduleManager({ now: clock.now, idGen: seqIds() });
+	mgr.reset("sess-1");
+	const { task: a, event: ea } = mgr.create({ cron: "*/10 * * * *", prompt: "check CI" });
+	const { task: b, event: eb } = mgr.create({ cron: "*/10 * * * *", prompt: "check deploy" });
+	const { event: ec } = mgr.create({ delay: "10m", prompt: "one-shot" });
+	const journal = [ea, eb, ec];
+
+	// Nothing delivered: nothing recorded.
+	assert.deepEqual(mgr.recordRunResult({ status: "ok", summary: "x" }), []);
+
+	clock.advance(10 * 60_000);
+	mgr.tick(clock.now());
+	const { deliveries, tombstones } = mgr.drainPendingForDelivery(clock.now());
+	journal.push(...tombstones);
+	assert.equal(deliveries.length, 3);
+	assert.equal(mgr.inFlightCount, 3);
+	const events = mgr.recordRunResult({ status: "attention", summary: "gh auth expired" }, clock.now());
+	journal.push(...events);
+	// The one-shot is gone once it fires, so only the two recurring tasks get the result.
+	assert.deepEqual(events.map((e) => e.op === "result" && e.id).sort(), [a.id, b.id].sort());
+	assert.equal(mgr.inFlightCount, 0);
+	assert.equal(mgr.lastResult(a.id)?.status, "attention");
+
+	// An Escape abort is recorded as aborted; the history keeps the latest MAX_RUN_HISTORY results.
+	for (let i = 0; i < MAX_RUN_HISTORY + 2; i++) {
+		mgr.triggerNow(a.id);
+		mgr.drainPendingForDelivery(clock.advance(1000));
+		journal.push(...mgr.recordRunResult(classifyRunReply({ text: "OK fine" }, i === MAX_RUN_HISTORY + 1)));
+	}
+	assert.equal(mgr.history(a.id).length, MAX_RUN_HISTORY);
+	assert.equal(mgr.lastResult(a.id)?.status, "aborted");
+	assert.equal(mgr.history(b.id).length, 1);
+
+	const entries: SessionBranchEntryLike[] = journal.map((data) => ({ type: "custom", customType: SCHEDULE_ENTRY_TYPE, data }));
+	const histories = reconstructHistoryFromBranch(entries, "sess-1");
+	assert.equal(histories.get(a.id)?.length, MAX_RUN_HISTORY);
+	assert.equal(histories.get(b.id)?.[0].summary, "gh auth expired");
+	assert.equal(reconstructHistoryFromBranch(entries, "other-session").size, 0);
+
+	const restored = new ScheduleManager({ now: clock.now, idGen: seqIds() });
+	const restoredTasks = reconstructTasksFromBranch(entries, "sess-1", clock.now());
+	restored.loadRestored("sess-1", restoredTasks, histories);
+	assert.deepEqual(restored.history(a.id), mgr.history(a.id));
+	// The run count survives as the number of recorded results.
+	assert.equal(restoredTasks.find((t) => t.id === a.id)?.runCount, MAX_RUN_HISTORY + 3);
+	assert.equal(restoredTasks.find((t) => t.id === b.id)?.runCount, 1);
+
+	// Deleting a task drops its history, in memory and on reconstruction.
+	const removed = mgr.delete(a.id, "user")!;
+	assert.deepEqual(mgr.history(a.id), []);
+	entries.push({ type: "custom", customType: SCHEDULE_ENTRY_TYPE, data: removed.event });
+	assert.equal(reconstructHistoryFromBranch(entries, "sess-1").has(a.id), false);
+});
+
+test("plannedRuns previews the runs create() schedules", () => {
+	const now = new Date(2026, 11, 16, 18, 0, 0, 0).getTime(); // Wed 18:00
+	assert.deepEqual(plannedRuns({ cron: "0 9 * * 1-5", prompt: "x" }, now), [
+		new Date(2026, 11, 17, 9, 0).getTime(),
+		new Date(2026, 11, 18, 9, 0).getTime(),
+		new Date(2026, 11, 21, 9, 0).getTime(),
+	]);
+	// Every 5 minutes runs 4m45s from now first, as create() does.
+	assert.deepEqual(plannedRuns({ cron: "*/5 * * * *", prompt: "x" }, now), [now + FIVE_MIN_CACHE_MS]);
+	assert.deepEqual(plannedRuns({ cron: "30 18 16 12 *", prompt: "x", recurring: false }, now), [new Date(2026, 11, 16, 18, 30).getTime()]);
+	assert.deepEqual(plannedRuns({ delay: "20m", prompt: "x" }, now), [now + 20 * 60_000]);
+
+	const mgr = new ScheduleManager({ now: () => now, idGen: seqIds() });
+	mgr.reset("s");
+	assert.equal(mgr.create({ cron: "0 9 * * 1-5", prompt: "x" }).task.nextRunAt, plannedRuns({ cron: "0 9 * * 1-5", prompt: "x" }, now)[0]);
 });

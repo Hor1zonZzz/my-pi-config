@@ -18,8 +18,9 @@ The definitions live in `agents/*.md` as `key: value` frontmatter: `name`, `desc
 
 - `subagent { agent, task, background?, cwd? }`
   - By default it waits and returns the answer. While the run works, the tool row shows its current tool and its token use.
-  - `background: true` returns a job id (`sa-N`) at once. When the run finishes, its answer arrives as a message that wakes the session. Print and JSON modes always run in the foreground, because they exit once the agent settles.
-- `subagent_job { id?, action?, message? }` lists background jobs and shows one (`status`), waits for it (`wait`), stops it (`cancel`) or steers it (`steer` with `message`).
+  - A waiting call never holds up the user. Pi delivers a message typed during a run only after the running tool calls return, so when the user sends one (or one is already queued when the call starts), the call returns at once and the run continues as background job `sa-N`; the model answers the user first and the run's answer arrives later as a message. Esc does the same: it stops waiting, not the run (cancel it with `subagent_job cancel`). There is no time limit that moves a call to the background.
+  - `background: true` returns a job id (`sa-N`) at once. When the run finishes, its answer arrives as a message that wakes the session. Print and JSON modes always run in the foreground, because they exit once the agent settles; there an abort stops the run.
+- `subagent_job { id?, action?, message? }` lists jobs and shows one (`status`), waits for it (`wait`), stops it (`cancel`) or steers it (`steer` with `message`). A `wait` also ends when the user sends a message, leaving the job running and its answer still to be delivered.
 
 Messages to a subagent are steering only: `steer` reaches a run that is still working (pi-subagent delivers it after the run's current step), and a finished run is refused. There is no follow-up after a run ends. When a run finishes, its transcript is copied into Pi's sessions (`<agent-dir>/sessions/--<cwd>--/<time>_<id>.jsonl`, also shown in `/resume`), then the run is stopped, which deletes pi-subagent's run directory. Its usage is added to the dispatching session with `pi.appendUsage`. Running jobs are stopped the same way on reload, session replacement and quit.
 
@@ -41,4 +42,4 @@ Right after spawning, the wrapper writes `board.json` (owner, parent, name, task
 node --test extensions/subagents/*.test.ts
 ```
 
-They cover the agent file format and the shipped agent choices, `/subagents` overrides, and the wrapper against a stand-in pi-subagent CLI: spawn arguments, the board tag, wait results, steering only a working run, and keeping the transcript before stopping.
+They cover the agent file format and the shipped agent choices, `/subagents` overrides, the job table (`jobs.ts`: moving a waiting call to the background on a user message or Esc, interrupted waits, delivering each answer once), and the wrapper against a stand-in pi-subagent CLI: spawn arguments, the board tag, wait results, steering only a working run, and keeping the transcript before stopping.

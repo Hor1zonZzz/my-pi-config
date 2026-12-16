@@ -63,7 +63,7 @@ cd my-pi-config
 
 `<列表>` 支持逗号分隔或重复传入，也支持分组别名：`all`、`extensions`、`packages`、`prompts`。
 
-安装程序会在替换或移除受管文件之前，在 `~/.pi/agent/backups/` 下创建带时间戳的备份。它不设置模型覆盖项，不会修改本机的 `models.json`，并会保留 `settings.json` 中非本仓库管理的第三方包。仅当选中 `herdr` 时，才会从上游 `master` 分支刷新 Herdr 技能并安装 `herdr` 与 `herdr-pi-reference` 技能（远端不可用时回退本地缓存）；当 Pi 在 Herdr 内启动时，本地集成检查器会在 Herdr 的 Pi 集成缺失或过旧时发出警告，绝不会自动安装或更新由 Herdr 管理的集成。同步模式下还会先备份、再删除已退役的 `extensions/plan-mode/`、`extensions/code-mode/`、`extensions/hairline/`、`extensions/codex-fast-toggle/`、`extensions/codex-server-compaction/`、`extensions/codex-accounts/`、旧的全局 `codex-fast.json`、已退役的外部 `pi-openai-server-compaction` Git 包 checkout、旧本地 subagent 扩展及其代理与工作流提示词。选中 `subagents` 时还会安装 `pi-subagent` 包，并把 `~/.pi/agent/bin/subagent` 链接到它的命令行（`pi-subagent` 需要 tmux 和 Node.js 22.19 或更新版本）。重启 Pi 或运行：
+安装程序会在替换或移除受管文件之前，在 `~/.pi/agent/backups/` 下创建带时间戳的备份。它不设置模型覆盖项，不会修改本机的 `models.json`，并会保留 `settings.json` 中非本仓库管理的第三方包。仅当选中 `herdr` 时，才会从上游 `master` 分支刷新 Herdr 技能并安装 `herdr` 与 `herdr-pi-reference` 技能（远端不可用时回退本地缓存）；当 Pi 在 Herdr 内启动时，本地集成检查器会在 Herdr 的 Pi 集成缺失或过旧时发出警告，绝不会自动安装或更新由 Herdr 管理的集成。无论同步、增量还是移除模式，安装程序都会先备份、再删除已退役的 `extensions/plan-mode/`、`extensions/code-mode/`、`extensions/hairline/`、`extensions/codex-fast-toggle/`、`extensions/codex-server-compaction/`、`extensions/codex-accounts/`、旧的全局 `codex-fast.json`、已退役的外部 `pi-openai-server-compaction` Git 包 checkout、旧本地 subagent 扩展及其代理与工作流提示词。选中 `subagents` 时还会安装 `pi-subagent` 包，并把 `~/.pi/agent/bin/subagent` 链接到它的命令行（`pi-subagent` 需要 tmux 和 Node.js 22.19 或更新版本）。重启 Pi 或运行：
 
 ```text
 /reload

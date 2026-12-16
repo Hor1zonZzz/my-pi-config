@@ -74,7 +74,7 @@ skill to `~/.pi/agent/skills/herdr-pi-reference/`; an existing Herdr cache is
 used when the remote is temporarily unavailable. When Pi starts inside Herdr,
 the local integration checker warns if Herdr's Pi integration is missing or
 outdated; it never installs or updates the Herdr-managed integration
-automatically. In sync mode, the installer also backs up and removes the
+automatically. In every mode (sync, add, and remove), the installer also backs up and removes the
 retired `extensions/plan-mode/`, `extensions/code-mode/`, `extensions/hairline/`,
 `extensions/codex-fast-toggle/`, `extensions/codex-server-compaction/`, and
 `extensions/codex-accounts/`, the former global `codex-fast.json` state file, and the retired external

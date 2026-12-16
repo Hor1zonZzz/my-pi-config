@@ -161,11 +161,6 @@ export class Jobs<O extends { status: string }> {
 		return waiters.length;
 	}
 
-	/** Hands a finished job's answer to the session again (an abort dropped it). */
-	redeliver(job: Job<O>): void {
-		if (job.status !== "running" && job.status !== "cancelled" && !job.claimed) this.hooks.deliver(job);
-	}
-
 	async cancel(job: Job<O>): Promise<void> {
 		if (job.status === "running") job.controller.abort();
 		await job.done;

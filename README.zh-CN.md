@@ -26,7 +26,7 @@
 - `memory/` — 按项目管理记忆。会话开始时冻结精简索引，`memory` 工具读写 `/memories` 下的笔记，也能按关键词搜索本项目的历史会话。独立运行的 Dream 直接保留偏好、纠正、决定和安全边界，普通经验需两个不同会话印证。`/memory` 管理开关、笔记、Dream 和调用历史（[详细说明](extensions/memory/README.md)）。
 - `schedule-task/` — 对齐 Claude Code `/loop` 与 `CronCreate`/`CronList`/`CronDelete` 的会话内定时巡检与一次性提醒：提供 `cron_create`、`cron_list`、`cron_delete`、`/loop <间隔> <提示词>` 与 `/cron`，支持输入框下方可点击单行状态条和鼠标点击/滚轮/键盘操作浮层面板（[详细说明](extensions/schedule-task/README.md)）
 - `codex-statusline/` — 在 Codex TUI 中自动显示当前账号与周额度剩余比例；`openai` ChatGPT 登录时显示其账号、邮箱相同的 Codex 登录的周额度以及额度用尽状态；同一 agent 目录内的 session 共享五分钟账号/用户额度缓存（[详细说明](extensions/codex-statusline/README.zh-CN.md)）
-- `subagents/` — 基于 [`pi-subagent`](https://github.com/badlogic/pi-subagent) 的 `subagent` 工具（每次运行都是独立 tmux 会话里的一个 Pi）：`explore`（DeepSeek Flash）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon），可前台等待，也可后台运行并在完成时发消息唤醒会话；运行中可以 steer，结束后的记录保存为 Pi 会话，运行状态会上报给 pi-board；`/subagents` 可修改每个 agent 的模型和思考等级，对所有会话生效。Claude Code 的 `pi-explore` 也走同一层（[详情](extensions/subagents/README.md)）
+- `subagents/` — 基于 [`pi-subagent`](https://github.com/badlogic/pi-subagent) 的 `subagent` 工具（每次运行都是独立 tmux 会话里的一个 Pi）：`explore`（DeepSeek Flash）、`worker`（GPT-6.3 Astra）和 `reviewer`（Gemini 4 Carbon），可前台等待（等待中用户插话或按 Esc 会立刻把调用转到后台，子 agent 继续工作，结果稍后送达，不会挡住对话），也可后台运行并在完成时发消息唤醒会话；运行中可以 steer，结束后的记录保存为 Pi 会话，运行状态会上报给 pi-board；`/subagents` 可修改每个 agent 的模型和思考等级，对所有会话生效。Claude Code 的 `pi-explore` 也走同一层（[详情](extensions/subagents/README.md)）
 
 ## Pi 兼容性
 

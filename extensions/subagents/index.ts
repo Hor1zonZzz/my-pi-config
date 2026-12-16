@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, ModelSelectorComponent } from "@earendil-works/pi-coding-agent";
-import { matchesKey } from "@earendil-works/pi-tui";
+import { getKeybindings, isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { Delivery } from "./delivery.ts";
 import { type AgentDefinition, loadAgents, THINKING_LEVELS, type ThinkingLevel } from "./agents.ts";
 import { type BoardRecord, markEnded, readUsage, type UsageSnapshot, writeRecord } from "./board.ts";
 import { applyOverride, readOverrides, setOverride, writeOverrides } from "./config.ts";
@@ -155,25 +156,30 @@ export default function subagents(pi: ExtensionAPI) {
 		changed: () => updateStatus(),
 		deliver: (job) => {
 			if (session?.id !== owners.get(job.id)) return;
-			const content = `Background subagent ${job.id} (${job.agent}) ${job.status}. Task: ${job.task}\n\n${resultText(job.agent, job.outcome!)}`;
-			unread.set(job.id, content);
-			try {
-				pi.sendMessage(
-					{
-						customType: MESSAGE_TYPE,
-						content,
-						display: true,
-						details: { jobId: job.id, agent: job.agent, status: job.status, transcript: job.outcome!.transcript },
-					},
-					{ deliverAs: "steer", triggerTurn: true },
-				);
-			} catch {
-				// The session runtime may already be gone.
-			}
+			// A tool host such as codemode may have reported the call aborted when Esc only stopped the wait.
+			const kept = job.promotedBy === "abort" ? " It kept working after Esc stopped the wait, even if that call was reported as aborted or cancelled." : "";
+			delivery.deliver(job.id, `Background subagent ${job.id} (${job.agent}) ${job.status}.${kept} Task: ${job.task}\n\n${resultText(job.agent, job.outcome!)}`);
 		},
 	});
-	/** Answers sent to the session and not yet seen at message_start, by job id. */
-	const unread = new Map<string, string>();
+	const delivery = new Delivery((id, content) => {
+		const job = jobs.get(id);
+		// A resend is skipped once subagent_job has returned the answer to the model.
+		if (!job || job.claimed || session?.id !== owners.get(id)) return;
+		try {
+			pi.sendMessage(
+				{
+					customType: MESSAGE_TYPE,
+					content,
+					display: true,
+					details: { jobId: id, agent: job.agent, status: job.status, transcript: job.outcome?.transcript },
+				},
+				{ deliverAs: "steer", triggerTurn: true },
+			);
+		} catch {
+			// The session runtime may already be gone.
+		}
+	});
+	let stopKeyWatch: (() => void) | undefined;
 	/** A user message is queued; a subagent call that starts before it is delivered must not block it. */
 	let pendingUserSteer = false;
 	let session: { id: string; ctx: ExtensionContext } | undefined;
@@ -390,21 +396,17 @@ export default function subagents(pi: ExtensionAPI) {
 	pi.on("message_start", (event) => {
 		const message = event.message as { role?: string; customType?: string; content?: unknown };
 		if (message.role === "user") pendingUserSteer = false;
-		if (message.role === "custom" && message.customType === MESSAGE_TYPE) {
-			for (const [id, content] of unread) if (content === message.content) unread.delete(id);
-		}
+		if (message.role === "custom" && message.customType === MESSAGE_TYPE) delivery.onMessageStart(message.content);
 	});
-	// Esc in the TUI clears steered messages still queued, so an answer sent just before it is sent again.
-	pi.on("agent_settled", (event, ctx) => {
-		if (!event.aborted || ctx.mode !== "tui") return;
-		for (const id of [...unread.keys()]) {
-			const job = jobs.get(id);
-			unread.delete(id);
-			if (job) jobs.redeliver(job);
-		}
+	pi.on("agent_start", (_event, ctx) => {
+		delivery.onAgentStart(ctx.signal);
 	});
-	pi.on("agent_end", () => {
+	pi.on("agent_end", (event) => {
 		pendingUserSteer = false;
+		delivery.onAgentEnd(event.messages.some((m) => m.role === "assistant" && (m as { stopReason?: string }).stopReason === "aborted"));
+	});
+	pi.on("agent_settled", (event) => {
+		delivery.onAgentSettled(event.aborted);
 	});
 
 	// ---- /subagents: pick an agent, then change its model or thinking level, or reset it. ----
@@ -481,6 +483,22 @@ export default function subagents(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		session = { id: ctx.sessionManager.getSessionId(), ctx };
+		// Only the TUI empties Pi's queues on Esc and on the dequeue key, dropping answers steered into them.
+		delivery.reset({ resendDropped: ctx.mode === "tui" });
+		stopKeyWatch?.();
+		stopKeyWatch = undefined;
+		if (ctx.hasUI) {
+			// The dequeue key pulls queued user messages back into the editor: none is pending any more.
+			stopKeyWatch = ctx.ui.onTerminalInput((data) => {
+				if (!pendingUserSteer || isKeyRelease(data)) return undefined;
+				try {
+					if (getKeybindings().matches(data, "app.message.dequeue" as never)) pendingUserSteer = false;
+				} catch {
+					// Keybindings are optional; a stale flag only moves one more call to the background.
+				}
+				return undefined;
+			});
+		}
 		updateStatus();
 	});
 
@@ -493,7 +511,9 @@ export default function subagents(pi: ExtensionAPI) {
 		await Promise.allSettled([...live].map((handle) => finishRun(runs, handle)));
 		live.clear();
 		owners.clear();
-		unread.clear();
+		delivery.reset();
+		stopKeyWatch?.();
+		stopKeyWatch = undefined;
 		if (event.reason !== "reload" && dispatched) markEnded(agentDir, owner);
 	});
 }

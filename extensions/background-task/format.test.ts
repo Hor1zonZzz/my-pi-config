@@ -7,9 +7,14 @@ import {
 	formatDuration,
 	promotedMessage,
 	signalFromExitCode,
+	startedMessage,
+	taskStopMessage,
 	type TaskRecord,
+	type WaitSummary,
 	waitIdleMessage,
 	waitInterruptedMessage,
+	waitMissingMessage,
+	waitQueuedMessage,
 	waitTimeoutMessage,
 } from "./format.ts";
 
@@ -70,16 +75,18 @@ test("promoted message distinguishes user interruption from timeout promotion", 
 	assert.match(byUser, /moved to the background after 3s because a new user message arrived/);
 	assert.match(byUser, /Read and address the new user message first\./);
 	assert.match(byUser, /`wait\(\{ id: "bg-1" \}\)`/);
-	assert.match(byUser, /kill -- -4242/);
+	assert.match(byUser, /task_stop\(\{ id: "bg-1" \}\)/);
+	assert.match(startedMessage(running), /task_stop\(\{ id: "bg-1" \}\)/);
 
 	const byTimeout = promotedMessage({ ...running, promotedBy: "timeout", promotedAfterMs: 30_000 }, ["building"]);
 	assert.match(byTimeout, /was still running after 30s, so it continues as background task bg-1/);
 	assert.doesNotMatch(byTimeout, /new user message/);
 });
 
-test("wait messages format interrupted, timed-out, and idle states", () => {
-	const running = [
+test("wait messages format bg + monitor progress, queued, missing, and idle states", () => {
+	const running: WaitSummary[] = [
 		{
+			kind: "bg",
 			id: "bg-1",
 			command: "pnpm test",
 			pgid: 1234,
@@ -89,16 +96,42 @@ test("wait messages format interrupted, timed-out, and idle states", () => {
 			newLines: 4,
 			tail: ["PASS a.test.ts", "running b.test.ts"],
 		},
+		{
+			kind: "mon",
+			id: "mon-1",
+			description: "errors in deploy.log",
+			logPath: "/scratch/monitor/mon-1.log",
+			stderrPath: "/scratch/monitor/mon-1.stderr.log",
+			elapsedMs: 120_000,
+			remainingMs: 180_000,
+			events: 2,
+			lines: 5,
+			newLines: 1,
+		},
 	];
 	const interrupted = waitInterruptedMessage(running, "user");
 	assert.match(interrupted, /Stopped waiting because a new user message arrived/);
 	assert.match(interrupted, /bg-1 \(running 1m05s, 12 lines, \+4 new lines, pgid 1234\)/);
+	assert.match(interrupted, /mon-1 \(monitor running 2m00s, 3m00s left, 2 events, 5 lines, \+1 new line\): errors in deploy\.log/);
 	assert.match(interrupted, /Call `wait` again/);
+	assert.equal(waitInterruptedMessage(running, "shutdown"), "Stopped waiting because the session is shutting down.");
 
 	const timedOut = waitTimeoutMessage(270_000, running);
-	assert.match(timedOut, /Wait window elapsed after 4m30s; 1 background task is still running/);
+	assert.match(timedOut, /Wait window elapsed after 4m30s; 2 background items are still running/);
 	assert.match(timedOut, /PASS a\.test\.ts\nrunning b\.test\.ts/);
+	assert.match(timedOut, /task_stop\(\{ id: "<id>" \}\)/);
 
-	assert.match(waitIdleMessage(), /No background tasks are currently running\./);
+	assert.match(waitQueuedMessage(["mon-1"]), /notification is already queued for mon-1/i);
+	assert.match(waitMissingMessage("sa-1"), /subagent_job\(\{ id: "sa-1", action: "wait" \}\)/);
+	assert.match(waitMissingMessage("bg-9"), /No background task or monitor with id bg-9/);
+	assert.match(taskStopMessage("bg-1", "stopping"), /Stop requested for bg-1/);
+	assert.match(taskStopMessage("mon-1", "finished"), /mon-1 has already finished/);
+	assert.match(taskStopMessage("sa-1", "missing"), /subagent_job\(\{ id: "sa-1", action: "cancel" \}\)/);
+
+	assert.match(waitIdleMessage(), /No background tasks or monitors are currently running\./);
 	assert.match(waitIdleMessage(base), /Most recent task: bg-1 exited with code 1/);
+	assert.match(
+		waitIdleMessage({ kind: "mon", id: "mon-1", outcome: "expired", logPath: "/scratch/monitor/mon-1.log" }),
+		/Most recent monitor: mon-1 expired/,
+	);
 });

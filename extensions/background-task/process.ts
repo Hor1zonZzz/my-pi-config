@@ -120,6 +120,24 @@ export class AbortDeferredSender {
 		if (aborted) this.aborting = true;
 	}
 
+	/**
+	 * Waking reports still held here or steered but not yet seen at message_start.
+	 * Pi's pending user-message count does not include custom steers. Never consume
+	 * them here: an abort may still require the sender to redeliver them.
+	 */
+	pendingIds(id?: string, kinds?: readonly string[]): string[] {
+		const ids = new Set<string>();
+		for (const item of [...this.steered, ...this.held]) {
+			if (item.sessionId !== this.sessionId) continue;
+			const { taskId, monitorId, kind } = item.message.details;
+			const candidate = taskId ?? monitorId;
+			if (typeof candidate !== "string" || (id !== undefined && candidate !== id)) continue;
+			if (kinds && (typeof kind !== "string" || !kinds.includes(kind))) continue;
+			ids.add(candidate);
+		}
+		return [...ids];
+	}
+
 	/** message_start: a steered message reached the run. */
 	onMessageStart(message: { role?: unknown; customType?: unknown; content?: unknown }): void {
 		if (message.role !== "custom") return;

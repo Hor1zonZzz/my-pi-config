@@ -7,7 +7,7 @@
  */
 import { getMarkdownTheme, type MessageRenderer, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Markdown, Spacer, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { firstLine, formatDuration, type PromotionReason, type TaskRecord, type WaitRunningSummary } from "./format.ts";
+import { firstLine, formatDuration, type PromotionReason, type TaskRecord, type WaitSummary } from "./format.ts";
 import type { MonitorRecord } from "./monitor-format.ts";
 
 type Color = Parameters<Theme["fg"]>[0];
@@ -105,7 +105,8 @@ function header(theme: Theme, state: State, id: string, text: string | undefined
 // state. Current output is in the footer entries' viewer (↓ from the editor, Enter, Enter).
 
 function stopHint(theme: Theme, id: string, pgid: number | undefined): string {
-	return `  ${theme.fg("dim", "stop  ")} ${theme.fg("muted", pgid ? `kill -- -${pgid}  or  /bg stop ${id}` : `/bg stop ${id}`)}`;
+	const extra = pgid ? `  ·  pgid ${pgid}` : "";
+	return `  ${theme.fg("dim", "stop  ")} ${theme.fg("muted", `task_stop({ id: "${id}" })  or  /bg stop ${id}${extra}`)}`;
 }
 
 export interface TaskRowInfo {
@@ -159,7 +160,7 @@ export function renderWaitCall(
 	defaultTimeoutMs: number,
 ): Component {
 	return new Lines(() => {
-		const target = args.id ? args.id : "any background task";
+		const target = args.id ? oneLine(args.id) : "any task or monitor";
 		const timeoutMs =
 			typeof args.timeout_seconds === "number" && Number.isFinite(args.timeout_seconds) && args.timeout_seconds > 0
 				? args.timeout_seconds * 1000
@@ -171,14 +172,18 @@ export function renderWaitCall(
 }
 
 export interface WaitRowDetails {
-	kind?: "waiting" | "completed" | "interrupted" | "timeout" | "idle" | "missing";
+	kind?: "waiting" | "completed" | "monitor_event" | "monitor_ended" | "queued" | "interrupted" | "timeout" | "idle" | "missing";
 	taskId?: string;
 	runningCount?: number;
 	reason?: "user" | "aborted" | "shutdown";
 	waitedMs?: number;
 	task?: TaskRecord;
+	monitor?: MonitorRecord;
+	eventKind?: "event" | "silent";
+	preview?: string[];
+	queuedIds?: string[];
 	tail?: string[];
-	running?: WaitRunningSummary[];
+	running?: WaitSummary[];
 	recentId?: string;
 	recentState?: string;
 }
@@ -187,8 +192,8 @@ export function renderWaitRow(theme: Theme, details: WaitRowDetails, expanded: b
 	return new Lines((width) => {
 		if (details.kind === "waiting") {
 			const label = details.taskId
-				? `waiting for ${details.taskId}`
-				: `waiting for ${plural(details.runningCount ?? 1, "background task")}`;
+				? `waiting for ${oneLine(details.taskId)}`
+				: `waiting for ${plural(details.runningCount ?? 1, "background item")}`;
 			return [`${theme.fg("accent", spinner())} ${theme.fg("accent", label)}${theme.fg("muted", " · send a message anytime to interrupt")}`];
 		}
 		if (details.kind === "completed" && details.task) {
@@ -205,17 +210,61 @@ export function renderWaitRow(theme: Theme, details: WaitRowDetails, expanded: b
 			if (expanded && task.logPath) lines.push(`  ${theme.fg("dim", "log   ")} ${theme.fg("muted", task.logPath)}`);
 			return lines;
 		}
+		if (details.kind === "monitor_event" && details.monitor) {
+			const monitor = details.monitor;
+			const isSilent = details.eventKind === "silent";
+			const state: State = isSilent
+				? { icon: "◷", label: "no stdout yet", color: "warning" }
+				: { icon: "●", label: "event (still watching)", color: "accent" };
+			const lines = [
+				header(theme, state, monitor.id, monitor.description, `${plural(monitor.events, "event")} · ${plural(monitor.lines, "line")}`, width),
+			];
+			const limit = expanded ? EXPANDED_TAIL : COLLAPSED_TAIL;
+			const preview = isSilent ? (details.preview ?? []).slice(-limit) : (details.preview ?? []).slice(0, limit);
+			if (preview.length > 0) lines.push(...gutterLines(theme, preview, isSilent ? "warning" : "toolOutput"));
+			if (expanded) {
+				lines.push(`  ${theme.fg("dim", "stdout")} ${theme.fg("muted", monitor.logPath)}`);
+				lines.push(`  ${theme.fg("dim", "stderr")} ${theme.fg("muted", monitor.stderrPath)}`);
+			}
+			return lines;
+		}
+		if (details.kind === "monitor_ended" && details.monitor) {
+			const monitor = details.monitor;
+			const state = monitorState(monitor);
+			const elapsed = formatDuration((monitor.endedAt ?? monitor.startedAt) - monitor.startedAt);
+			const lines = [
+				header(theme, state, monitor.id, monitor.description, `${elapsed} · ${plural(monitor.events, "event")}`, width),
+			];
+			if (monitor.status === "failed" && monitor.error) lines.push(`  ${theme.fg("error", oneLine(monitor.error))}`);
+			if (expanded) {
+				lines.push(`  ${theme.fg("dim", "stdout")} ${theme.fg("muted", monitor.logPath)}`);
+				lines.push(`  ${theme.fg("dim", "stderr")} ${theme.fg("muted", monitor.stderrPath)}`);
+			}
+			return lines;
+		}
+		if (details.kind === "queued") {
+			const ids = (details.queuedIds ?? []).join(", ");
+			return [`${theme.fg("accent", "●")} ${theme.fg("accent", "notification already queued")}${ids ? theme.fg("muted", ` · ${ids}`) : ""}`];
+		}
 		if (details.kind === "interrupted") {
 			const running = details.running ?? [];
 			const why =
 				details.reason === "user"
 					? "paused waiting · new user message"
-					: "stopped waiting · background tasks keep running";
+					: details.reason === "shutdown"
+						? "stopped waiting · session shutting down"
+						: "stopped waiting · background items keep running";
 			const lines = [`${theme.fg("accent", "●")} ${theme.fg("accent", why)}`];
-			for (const task of running) {
-				lines.push(
-					`  ${theme.fg("dim", "•")} ${theme.bold(task.id)} ${theme.fg("muted", `running ${formatDuration(task.elapsedMs)} · ${plural(task.lines, "line")} · ${firstLine(task.command, 60)}`)}`,
-				);
+			for (const item of running) {
+				if ("kind" in item && item.kind === "mon") {
+					lines.push(
+						`  ${theme.fg("dim", "•")} ${theme.bold(item.id)} ${theme.fg("muted", `watching ${formatDuration(item.elapsedMs)} · ${formatDuration(item.remainingMs)} left · ${plural(item.events, "event")} · ${oneLine(item.description)}`)}`,
+					);
+				} else {
+					lines.push(
+						`  ${theme.fg("dim", "•")} ${theme.bold(item.id)} ${theme.fg("muted", `running ${formatDuration(item.elapsedMs)} · ${plural(item.lines, "line")} · ${firstLine(item.command, 60)}`)}`,
+					);
+				}
 			}
 			return lines;
 		}
@@ -223,28 +272,59 @@ export function renderWaitRow(theme: Theme, details: WaitRowDetails, expanded: b
 			const running = details.running ?? [];
 			const waited = formatDuration(details.waitedMs ?? 0);
 			const lines = [
-				`${theme.fg("warning", "◷")} ${theme.fg("warning", `still running after ${waited}`)}${theme.fg("muted", ` · ${plural(running.length, "task")}`)}`,
+				`${theme.fg("warning", "◷")} ${theme.fg("warning", `still running after ${waited}`)}${theme.fg("muted", ` · ${plural(running.length, "item")}`)}`,
 			];
-			for (const task of running) {
+			for (const item of running) {
 				const delta =
-					task.newLines === undefined
+					item.newLines === undefined
 						? ""
-						: task.newLines > 0
-							? ` · +${plural(task.newLines, "new line")}`
+						: item.newLines > 0
+							? ` · +${plural(item.newLines, "new line")}`
 							: " · no new output";
-				lines.push(
-					`  ${theme.fg("dim", "•")} ${theme.bold(task.id)} ${theme.fg("muted", `${formatDuration(task.elapsedMs)} · ${plural(task.lines, "line")}${delta} · ${firstLine(task.command, 60)}`)}`,
-				);
-				const tail = task.tail.slice(-(expanded ? EXPANDED_TAIL : COLLAPSED_TAIL));
-				if (tail.length > 0) lines.push(...gutterLines(theme, tail));
+				if ("kind" in item && item.kind === "mon") {
+					lines.push(
+						`  ${theme.fg("dim", "•")} ${theme.bold(item.id)} ${theme.fg("muted", `${formatDuration(item.elapsedMs)} · ${formatDuration(item.remainingMs)} left · ${plural(item.events, "event")} · ${plural(item.lines, "line")}${delta} · ${oneLine(item.description)}`)}`,
+					);
+				} else {
+					lines.push(
+						`  ${theme.fg("dim", "•")} ${theme.bold(item.id)} ${theme.fg("muted", `${formatDuration(item.elapsedMs)} · ${plural(item.lines, "line")}${delta} · ${firstLine(item.command, 60)}`)}`,
+					);
+					const tail = item.tail.slice(-(expanded ? EXPANDED_TAIL : COLLAPSED_TAIL));
+					if (tail.length > 0) lines.push(...gutterLines(theme, tail));
+				}
 			}
 			return lines;
 		}
 		if (details.kind === "idle") {
 			const extra = details.recentId ? theme.fg("muted", ` · last: ${details.recentId} ${details.recentState ?? ""}`) : "";
-			return [`${theme.fg("muted", "■")} ${theme.fg("muted", "no background tasks running")}${extra}`];
+			return [`${theme.fg("muted", "■")} ${theme.fg("muted", "no background tasks or monitors running")}${extra}`];
 		}
-		return [`${theme.fg("error", "✗")} ${theme.fg("error", `unknown background task ${details.taskId ?? ""}`.trim())}`];
+		const missingId = details.taskId ? oneLine(details.taskId) : "";
+		return [`${theme.fg("error", "✗")} ${theme.fg("error", `unknown task or monitor ${missingId}`.trim())}`];
+	});
+}
+
+export function renderStopCall(theme: Theme, id: string | undefined): Component {
+	return new Lines(() => [
+		`${theme.fg("accent", theme.bold("stop"))} ${theme.fg("toolTitle", theme.bold("❯ "))}${theme.fg("toolTitle", theme.bold(id ? oneLine(id) : "…"))}`,
+	]);
+}
+
+export interface StopRowDetails {
+	id: string;
+	state: "stopping" | "finished" | "missing";
+}
+
+export function renderStopRow(theme: Theme, details: StopRowDetails): Component {
+	const id = oneLine(details.id);
+	return new Lines(() => {
+		if (details.state === "stopping") {
+			return [`${theme.fg("muted", "■")} ${theme.bold(id)}  ${theme.fg("muted", "stop requested")}`];
+		}
+		if (details.state === "finished") {
+			return [`${theme.fg("muted", "■")} ${theme.bold(id)}  ${theme.fg("muted", "already finished")}`];
+		}
+		return [`${theme.fg("error", "✗")} ${theme.fg("error", `unknown task or monitor ${id}`)}`];
 	});
 }
 

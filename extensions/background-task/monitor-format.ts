@@ -146,22 +146,19 @@ export function finalMessage(
 }
 
 export function monitorStartedMessage(monitor: MonitorRecord): string {
-	const stop = monitor.pgid
-		? `Stop it early with \`kill -- -${monitor.pgid}\` (signals the whole process group).`
-		: "Its process group ID was not reported yet; it can be stopped with the user's /bg command.";
 	return [
 		`Started monitor ${monitor.id}${monitor.pgid ? ` (process group ${monitor.pgid})` : ""}; it expires in ${formatDuration(monitor.timeoutMs)}.`,
 		"Each stdout line is delivered to you as an event, and its end is reported; do not poll or sleep waiting for events.",
 		`stdout: ${monitor.logPath}`,
 		`stderr (not events): ${monitor.stderrPath}`,
-		stop,
+		`Stop it early with \`task_stop({ id: "${monitor.id}" })\`, or the user can stop it with /bg stop.`,
 	].join("\n");
 }
 
 /** The one-time reminder for a monitor that has not printed a stdout line yet. */
 export function silentMessage(monitor: MonitorRecord, elapsedMs: number, stderrTail: readonly string[]): string {
 	const left = formatDuration(monitor.timeoutMs - elapsedMs);
-	const stop = monitor.pgid ? `\`kill -- -${monitor.pgid}\`` : "the user's /bg stop";
+	const stop = `\`task_stop({ id: "${monitor.id}" })\``;
 	const lines = [
 		`Monitor ${label(monitor)} has run for ${formatDuration(elapsedMs)} without printing a single stdout line, so no event has reached you. It expires in ${left}.`,
 		"If you expected output by now, the script is probably broken. Common causes: it prints only at the very end; a wrapper holds output until its command exits; a pipeline stage is not line-buffered; the filter never matches (for example `pgrep -f pattern` matching the shell that runs it, which `[p]attern` avoids); errors go to stderr, which is not an event.",

@@ -24,9 +24,12 @@ import {
 	type PromotionReason,
 	shortOutcome,
 	startedMessage,
+	taskStopMessage,
 	type TaskRecord,
 	waitIdleMessage,
 	waitInterruptedMessage,
+	waitMissingMessage,
+	waitQueuedMessage,
 	waitTimeoutMessage,
 } from "./format.ts";
 import {
@@ -49,6 +52,9 @@ import {
 	renderMonitorCall,
 	renderMonitorMessage,
 	renderMonitorRow,
+	renderStopCall,
+	renderStopRow,
+	type StopRowDetails,
 	renderTaskCall,
 	renderTaskMessage,
 	renderTaskRow,
@@ -59,12 +65,13 @@ import {
 import { type PanelDetail, type PanelRow, StatusPanels } from "./status-ui.ts";
 import { AbortDeferredSender } from "./process.ts";
 import { BackgroundTaskManager, CHECK_INTERVAL_MS, MESSAGE_TYPE, promoteAfterMsFrom } from "./task-manager.ts";
+import { WaitCoordinator } from "./wait-coordinator.ts";
 
 const STATUS_KEY = "background-task";
 const MONITOR_STATUS_KEY = "monitor";
 const PROMPT_SECTION = "scratchpad";
 /** Tools that need a session that outlives the turn; print and JSON modes exit once the agent settles. */
-const BACKGROUND_TOOLS = ["background_task", "wait", "monitor"];
+const BACKGROUND_TOOLS = ["background_task", "wait", "monitor", "task_stop"];
 /** Thrown through the built-in bash execution once its command has moved to the background. */
 const PROMOTED = "moved to background";
 /** How long a call started while a user message is queued may run before it moves to the background. */
@@ -114,6 +121,7 @@ export default function (pi: ExtensionAPI) {
 		(command, cwd, options) => operations.exec(command, cwd, options),
 		(message, options) => sender.send(message, options),
 	);
+	let waits = new WaitCoordinator(manager, monitors, sender);
 	let scratchpad: string | undefined;
 	const promoteAfterMs = promoteAfterMsFrom(process.env.PI_BASH_BACKGROUND_AFTER_MS);
 	const promoteAfter = formatDuration(promoteAfterMs);
@@ -132,6 +140,8 @@ export default function (pi: ExtensionAPI) {
 			promoteAfterMs > 0
 				? `${builtin.description} A command still running after ${promoteAfter} (or when a new user message arrives) continues as a background task, and its exit is reported later.`
 				: `${builtin.description} If a new user message arrives while a command is running, the command continues as a background task and its exit is reported later.`;
+		const bashRoutingGuideline =
+			"Use bash for a one-off check or immediate result. For repeated changes (log errors, PR/CI transitions, progress updates) use monitor; to wait on an existing bg-N or mon-N use wait, not a sleep or polling loop.";
 		const bashGuideline =
 			promoteAfterMs > 0
 				? `A bash command still running after ${promoteAfter}, or when a new user message arrives, is moved to the background: the call returns with the task ID, log path, and output so far, and the exit is reported automatically. Address any new user message first, then call wait if your next step depends on the command, continue other work, or end your turn.`
@@ -139,7 +149,7 @@ export default function (pi: ExtensionAPI) {
 		pi.registerTool({
 			...builtin,
 			description: bashDescription,
-			promptGuidelines: [...(builtin.promptGuidelines ?? []), bashGuideline],
+			promptGuidelines: [...(builtin.promptGuidelines ?? []), bashRoutingGuideline, bashGuideline],
 			// A command moved to the background is shown as a task row; anything else keeps the built-in look.
 			renderResult(result, options, theme, context) {
 				const details = result.details as
@@ -320,7 +330,7 @@ export default function (pi: ExtensionAPI) {
 					logPath: task.logPath,
 				};
 			},
-			stop: (id) => manager.stop(id),
+			stop: (id) => waits.stop(id) === "stopping",
 		},
 		{
 			kind: "mon",
@@ -351,7 +361,7 @@ export default function (pi: ExtensionAPI) {
 					stderrPath: monitor.stderrPath,
 				};
 			},
-			stop: (id) => monitors.stop(id),
+			stop: (id) => waits.stop(id) === "stopping",
 		},
 	]);
 
@@ -360,15 +370,15 @@ export default function (pi: ExtensionAPI) {
 			name: "background_task",
 			label: "Background Task",
 			description:
-				"Run a shell command in the background and return immediately. Output goes to a log file in the session scratchpad; when the command exits, its exit code and the end of its log are reported automatically.",
-			promptSnippet: "Run long shell commands in the background; their exit is reported automatically",
+				"Start a server or long shell command in the background and return immediately; get its exit report and log path when it finishes, not a live event stream.",
+			promptSnippet: "Start a server or long command in the background; get its exit report automatically",
 			promptGuidelines: [
 				promoteAfterMs > 0
-					? `Use background_task for servers, watchers, and other commands that keep running, and for commands you know will take minutes, so the call returns at once. Other long commands can use bash, which moves a command to the background after ${promoteAfter} or when a new user message arrives.`
-					: "Use background_task for servers, watchers, and other commands that keep running, and for commands you know will take minutes that you do not need to wait for, so the call returns at once. Commands run with bash wait in the foreground unless a new user message arrives, in which case they move to the background automatically.",
+					? `Use background_task for a server, build, test suite, or a command that exits once a single condition holds (e.g. \`until grep -q Ready app.log; do sleep 1; done\`). Use monitor if intermediate changes, errors, or progress updates matter. Other long commands can use bash, which moves a command to the background after ${promoteAfter} or when a new user message arrives.`
+					: "Use background_task for a server, build, test suite, or a command that exits once a single condition holds. Use monitor if intermediate changes, errors, or progress updates matter. Commands run with bash wait in the foreground unless a new user message arrives, in which case they move to the background automatically.",
 				"After starting a background task, do not sleep or poll in bash waiting for it. Continue with other work, call wait when your next step depends on its completion (it remains interruptible by new user messages), or end your turn and let its exit report wake you automatically.",
-				"Read a background task's log with read; the exit report gives its line count, so use an offset near the end. Stop a task with `kill -- -<pgid>`, and stop servers you started once they are no longer needed.",
-				`Every ${CHECK_INTERVAL_MS / 60_000} minutes a task is still running, you are sent the end of its log and asked to check it: if it is stuck, failing, or no longer needed, stop it and adjust; otherwise answer in one line. Prefer commands that print progress as they go, so these checks show whether it is advancing.`,
+				"Read a background task's log with read; the exit report gives its line count, so use an offset near the end. Stop a task with task_stop({ id }), and stop servers you started once they are no longer needed.",
+				`Every ${CHECK_INTERVAL_MS / 60_000} minutes a task is still running, you are sent the end of its log and asked to check it: if it is stuck, failing, or no longer needed, stop it with task_stop({ id }) and adjust; otherwise answer in one line. Prefer commands that print progress as they go, so these checks show whether it is advancing.`,
 			],
 			parameters: Type.Object({
 				command: Type.String({ description: "Shell command to run in the background" }),
@@ -401,25 +411,31 @@ export default function (pi: ExtensionAPI) {
 			name: "wait",
 			label: "Wait",
 			description:
-				`Wait for a running background task (or any running background task when id is omitted) to finish. Background tasks are background_task commands and bash commands or grep searches that moved to the background. Waits up to a bounded window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, max ${formatDuration(MAX_WAIT_TIMEOUT_MS)}). Returns immediately when a task finishes, when a new user steering message arrives (leaving tasks running so you can answer the user and wait again), or when the window elapses with a progress snapshot.`,
-			promptSnippet: "Wait for background tasks (bash, grep, background_task) to finish; wakes on completion or a new user message",
+				`Wait for the next bg-N completion or mon-N event batch, reminder, or end. Omit id to wait on either source. Waits up to a bounded window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, max ${formatDuration(MAX_WAIT_TIMEOUT_MS)}) and returns immediately on a matching report, a queued notification, or a new user steering message (leaving tasks and monitors running).`,
+			promptSnippet: "Wait for the next bg-N completion or mon-N event/end; wakes on reports or a new user message",
 			promptGuidelines: [
-				"Use wait when your next step depends on a background task (or on whichever running task finishes first when id is omitted)—for example a bash command or grep search that moved to the background, or a background_task you started. Do not sleep or poll in bash instead.",
-				`wait wakes immediately if the user sends another steering message (leaving the task running so you can answer and call wait again) or after its wait window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}, before prompt cache expires) with current progress so you can keep waiting.`,
-				"When nothing else depends on a background task right now, ending your turn also works—its exit report will wake you automatically.",
+				"Use wait only when your next step depends on an existing bg-N or mon-N. Otherwise continue working or end your turn—reports arrive automatically. A monitor event does not mean the monitor ended.",
+				"Do not sleep or poll in bash when waiting for a bg-N or mon-N. For subagent jobs (sa-N), use subagent_job instead.",
+				`wait wakes immediately on a new user steering message (leaving tasks and monitors running so you can answer and wait again), when a matching notification is already queued, or after its wait window (default ${formatDuration(DEFAULT_WAIT_TIMEOUT_MS)}) with progress.`,
 			],
-			parameters: Type.Object({
-				id: Type.Optional(
-					Type.String({
-						description: 'Background task ID (e.g. "bg-1"). Omit to wait for any running background task.',
-					}),
-				),
-				timeout_seconds: Type.Optional(
-					Type.Number({
-						description: `Max seconds to wait before returning a progress snapshot (default ${DEFAULT_WAIT_TIMEOUT_MS / 1000}, ${MIN_WAIT_TIMEOUT_MS / 1000} to ${MAX_WAIT_TIMEOUT_MS / 1000})`,
-					}),
-				),
-			}),
+			parameters: Type.Object(
+				{
+					id: Type.Optional(
+						Type.String({
+							description: 'Background task or monitor ID (e.g. "bg-1" or "mon-1"). Omit to wait for either source.',
+							minLength: 1,
+							maxLength: 64,
+							pattern: "^[^\\r\\n]+$",
+						}),
+					),
+					timeout_seconds: Type.Optional(
+						Type.Number({
+							description: `Max seconds to wait before returning a progress snapshot (default ${DEFAULT_WAIT_TIMEOUT_MS / 1000}, ${MIN_WAIT_TIMEOUT_MS / 1000} to ${MAX_WAIT_TIMEOUT_MS / 1000})`,
+						}),
+					),
+				},
+				{ additionalProperties: false },
+			),
 			renderCall(args, theme) {
 				return renderWaitCall(theme, args, DEFAULT_WAIT_TIMEOUT_MS);
 			},
@@ -429,23 +445,23 @@ export default function (pi: ExtensionAPI) {
 				return renderWaitRow(theme, details, options.expanded);
 			},
 			async execute(_toolCallId, params, signal, onUpdate, ctx) {
-				const interruptImmediately = pendingUserSteer && ctx.hasPendingMessages() ? ("user" as const) : undefined;
-				if (interruptImmediately) pendingUserSteer = false;
-				const runningCount = manager.runningIds().length;
-				if (!interruptImmediately && (params.id ? manager.runningIds().includes(params.id) : runningCount > 0)) {
+				if (pendingUserSteer && !ctx.hasPendingMessages()) pendingUserSteer = false;
+				const interruptImmediately = pendingUserSteer ? ("user" as const) : undefined;
+				const runningIds = waits.runningIds();
+				if (!interruptImmediately && (params.id ? runningIds.includes(params.id) : runningIds.length > 0)) {
 					onUpdate?.({
 						content: [
 							{
 								type: "text",
 								text: params.id
 									? `Waiting for ${params.id}…`
-									: `Waiting for ${runningCount} running background task${runningCount === 1 ? "" : "s"}…`,
+									: `Waiting for ${runningIds.length} running background item${runningIds.length === 1 ? "" : "s"}…`,
 							},
 						],
-						details: { kind: "waiting", taskId: params.id, runningCount } satisfies WaitRowDetails,
+						details: { kind: "waiting", taskId: params.id, runningCount: runningIds.length } satisfies WaitRowDetails,
 					});
 				}
-				const result = await manager.wait({
+				const result = await waits.wait({
 					taskId: params.id,
 					timeoutMs: params.timeout_seconds !== undefined ? params.timeout_seconds * 1000 : undefined,
 					signal,
@@ -461,13 +477,44 @@ export default function (pi: ExtensionAPI) {
 						} satisfies WaitRowDetails,
 					};
 				}
+				if (result.kind === "monitor_event") {
+					return {
+						content: [{ type: "text", text: result.text }],
+						details: {
+							kind: "monitor_event",
+							monitor: result.monitor,
+							eventKind: result.eventKind,
+							preview: result.preview,
+						} satisfies WaitRowDetails,
+					};
+				}
+				if (result.kind === "monitor_ended") {
+					return {
+						content: [{ type: "text", text: result.text }],
+						details: {
+							kind: "monitor_ended",
+							monitor: result.monitor,
+						} satisfies WaitRowDetails,
+					};
+				}
+				if (result.kind === "queued") {
+					return {
+						content: [{ type: "text", text: waitQueuedMessage(result.ids) }],
+						details: {
+							kind: "queued",
+							queuedIds: result.ids,
+						} satisfies WaitRowDetails,
+					};
+				}
 				if (result.kind === "interrupted") {
 					return {
 						content: [{ type: "text", text: waitInterruptedMessage(result.running, result.reason) }],
 						details: {
 							kind: "interrupted",
 							reason: result.reason,
-							running: result.running.map((task) => ({ ...task, tail: previewLines(task.tail, 8) })),
+							running: result.running.map((item) =>
+								item.kind === "bg" ? { ...item, tail: previewLines(item.tail, 8) } : item,
+							),
 						} satisfies WaitRowDetails,
 					};
 				}
@@ -477,24 +524,77 @@ export default function (pi: ExtensionAPI) {
 						details: {
 							kind: "timeout",
 							waitedMs: result.waitedMs,
-							running: result.running.map((task) => ({ ...task, tail: previewLines(task.tail, 8) })),
+							running: result.running.map((item) =>
+								item.kind === "bg" ? { ...item, tail: previewLines(item.tail, 8) } : item,
+							),
 						} satisfies WaitRowDetails,
 					};
 				}
 				if (result.kind === "idle") {
+					const recent = result.recent;
+					const recentFormatted =
+						recent && "events" in recent
+							? { kind: "mon" as const, id: recent.id, outcome: monitorOutcomeText(recent), logPath: recent.logPath }
+							: recent;
+					const recentState =
+						recent && "events" in recent
+							? shortMonitorOutcome(recent).text
+							: recent
+								? shortOutcome(recent).text
+								: undefined;
 					return {
-						content: [{ type: "text", text: waitIdleMessage(result.recent) }],
+						content: [{ type: "text", text: waitIdleMessage(recentFormatted) }],
 						details: {
 							kind: "idle",
-							recentId: result.recent?.id,
-							recentState: result.recent ? shortOutcome(result.recent).text : undefined,
+							recentId: recent?.id,
+							recentState,
 						} satisfies WaitRowDetails,
 					};
 				}
 				return {
-					content: [{ type: "text", text: `No background task with id ${result.taskId} in this session.` }],
+					content: [{ type: "text", text: waitMissingMessage(result.taskId) }],
 					isError: true,
 					details: { kind: "missing", taskId: result.taskId } satisfies WaitRowDetails,
+				};
+			},
+		}),
+	);
+
+	pi.registerTool(
+		defineTool({
+			name: "task_stop",
+			label: "Stop Task",
+			description:
+				"Request stopping a running background task (bg-N) or monitor (mon-N) in this session by ID, including backgrounded grep searches that have no process group.",
+			promptSnippet: "Stop a running bg-N background task or mon-N monitor by ID",
+			promptGuidelines: [
+				'Use task_stop({ id }) to stop a running bg-N or mon-N instead of assembling shell kill commands. Stopping an already finished ID is a no-op; for subagent jobs (sa-N), use subagent_job({ id, action: "cancel" }).',
+			],
+			parameters: Type.Object(
+				{
+					id: Type.String({
+						description: 'Background task or monitor ID in this session (e.g. "bg-1" or "mon-1").',
+						minLength: 1,
+						maxLength: 64,
+						pattern: "^[^\\r\\n]+$",
+					}),
+				},
+				{ additionalProperties: false },
+			),
+			renderCall(args, theme) {
+				return renderStopCall(theme, args.id);
+			},
+			renderResult(result, _options, theme, context) {
+				const details = result.details as StopRowDetails | undefined;
+				if (context.isError || !details?.id) return errorText(result, theme);
+				return renderStopRow(theme, details);
+			},
+			async execute(_toolCallId, params) {
+				const state = waits.stop(params.id);
+				return {
+					content: [{ type: "text", text: taskStopMessage(params.id, state) }],
+					isError: state === "missing",
+					details: { id: params.id, state } satisfies StopRowDetails,
 				};
 			},
 		}),
@@ -505,14 +605,14 @@ export default function (pi: ExtensionAPI) {
 			name: "monitor",
 			label: "Monitor",
 			description:
-				"Start a background watch script and return immediately. Each stdout line is delivered to you as an event while you keep working (lines within 200ms are grouped); stderr goes to a file and is not an event. The script's exit ends the watch and is reported. Every monitor expires after timeout_ms (default 5 minutes, at most 30 minutes); start it again if the watch is still needed.",
-			promptSnippet: "Watch logs, files, or remote state in the background; each stdout line arrives as an event",
+				"Watch for repeated changes and receive filtered stdout lines in batches (200ms) while the script runs; stderr goes to a file and is not an event. Script exit ends the watch, and every monitor expires after timeout_ms (default 5 minutes, at most 30 minutes).",
+			promptSnippet: "Watch logs, CI/PR status, or remote progress; filtered stdout lines arrive as events",
 			promptGuidelines: [
-				"Use monitor to be told about each occurrence of something (every ERROR line in a log, each new PR comment, each CI job result). To be told once when a condition holds or a command finishes, use background_task with a command that exits then, such as `until grep -q Ready app.log; do sleep 1; done`.",
+				"Use monitor for each new error, PR comment, CI transition, or progress change while a job runs. Emit only actionable changes; include failure and cancellation states. For a single exit report, use background_task instead.",
 				"In a monitor script, every pipeline stage must flush per line: `grep --line-buffered`, `awk` with `fflush()`, `sed -u`. Never pipe into `head`. `tail -f`, `while true`, and similar loops never exit on their own, so use them only when every occurrence matters.",
 				"A monitor's filter must match every terminal state, not only success: also match errors, tracebacks, crashes, `Killed`, and failed or cancelled statuses, because a silent monitor looks the same as one still waiting. For a command you run directly in the script, add `2>&1` so its errors reach the filter.",
 				"Emit only lines you would act on; never stream raw logs. A monitor that produces too many events is stopped. Poll remote APIs no more than every 30 seconds and tolerate transient failures (`|| true`).",
-				"Give each monitor a specific description such as `errors in deploy.log`. Stop one early with `kill -- -<pgid>`. After starting one, continue other work or end your turn; do not sleep or poll waiting for its events.",
+				"Give each monitor a specific description such as `errors in deploy.log`. Stop one early with task_stop({ id }). After starting one, continue other work, call wait if your next step depends on the next event, or end your turn; do not sleep or poll in bash waiting for its events.",
 				"Only what reaches the script's stdout is an event. A polling loop that keeps its result in a variable and prints only on the final state sends nothing until then; when progress matters (counts, stages, new results), print a short line each time it changes.",
 				"A wrapper that collects output and prints it when its command exits (for example a remote-exec helper that compacts its log) delivers nothing to a monitor until then; use its streaming mode, or call `ssh host '…'` directly. On the remote side flush every line as well (`grep --line-buffered`, `python3 -u`).",
 				"`pgrep -f PATTERN` also matches any shell whose command line contains PATTERN, such as the `ssh host '…'` or `bash -c` running the check, so the check always sees the process as alive. Write the pattern as `[d]ownload.py` so it cannot match itself.",
@@ -588,7 +688,8 @@ export default function (pi: ExtensionAPI) {
 				return "stop".startsWith(action) ? [{ value: "stop ", label: "stop", description: "Stop a running task" }] : null;
 			}
 			if (action !== "stop") return null;
-			return [...manager.runningIds(), ...monitors.runningIds()]
+			return waits
+				.runningIds()
 				.filter((id) => id.startsWith(partial))
 				.map((id) => ({ value: `stop ${id}`, label: id }));
 		},
@@ -597,7 +698,7 @@ export default function (pi: ExtensionAPI) {
 			if (action === "stop") {
 				if (!id) {
 					ctx.ui.notify("Usage: /bg stop <task or monitor id>", "warning");
-				} else if (manager.stop(id) || monitors.stop(id)) {
+				} else if (waits.stop(id) === "stopping") {
 					ctx.ui.notify(`Stopping ${id}.`, "info");
 				} else {
 					ctx.ui.notify(`${id} is not a running background task or monitor.`, "warning");
@@ -632,10 +733,9 @@ export default function (pi: ExtensionAPI) {
 		// handler returns { action: "handled" }) before foreground bash returns to the agent loop.
 		const timer = setTimeout(() => {
 			if (!ctx.hasPendingMessages()) return;
-			const woken = manager.promoteForeground("user") + manager.interruptWaiters("user");
-			if (woken === 0) {
-				pendingUserSteer = true;
-			}
+			pendingUserSteer = true;
+			manager.promoteForeground("user");
+			waits.interruptAll("user");
 		}, 0);
 		timer.unref?.();
 	});
@@ -674,8 +774,10 @@ export default function (pi: ExtensionAPI) {
 			scratchpad = undefined;
 			if (ctx.hasUI) ctx.ui.notify(`Could not create the session scratchpad: ${String(error)}`, "warning");
 		}
-		manager.startSession({ sessionId, scratchpad: dir, setStatus: () => panels.refresh() });
-		monitors.startSession({ sessionId, scratchpad: dir, setStatus: () => panels.refresh() });
+		waits = new WaitCoordinator(manager, monitors, sender);
+		const binding = { sessionId, scratchpad: dir, setStatus: () => panels.refresh() };
+		manager.startSession(binding, waits);
+		monitors.startSession(binding, waits);
 		if (ctx.hasUI) panels.attach(ctx.ui, ctx.mode === "tui");
 		if (!ctx.hasUI) {
 			// Print and JSON modes dispose the session as soon as the agent settles, which would
@@ -709,6 +811,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		waits.interruptAll("shutdown");
 		sender.reset();
 		await Promise.all([manager.shutdown(), monitors.shutdown()]);
 		panels.detach();

@@ -23,6 +23,21 @@ export interface WaitRunningSummary {
 	tail: string[];
 }
 
+export interface WaitMonitorSummary {
+	kind: "mon";
+	id: string;
+	description: string;
+	logPath: string;
+	stderrPath: string;
+	elapsedMs: number;
+	remainingMs: number;
+	events: number;
+	lines: number;
+	newLines?: number;
+}
+
+export type WaitSummary = WaitRunningSummary | (WaitRunningSummary & { kind: "bg" }) | WaitMonitorSummary;
+
 export interface TaskRecord {
 	id: string;
 	command: string;
@@ -136,14 +151,11 @@ export function completionMessage(task: TaskRecord, tail: readonly string[]): st
 }
 
 export function startedMessage(task: TaskRecord): string {
-	const stop = task.pgid
-		? `Stop it with \`kill -- -${task.pgid}\` (signals the whole process group).`
-		: "Its process group ID was not reported yet; it can be stopped with the user's /bg command.";
 	return [
 		`Started background task ${task.id}${task.pgid ? ` (process group ${task.pgid})` : ""}.`,
 		`Log: ${task.logPath}`,
 		"Its exit will be reported automatically with the exit code and the end of the log; do not poll or sleep waiting for it.",
-		stop,
+		`Stop it with \`task_stop({ id: "${task.id}" })\`, or the user can stop it with /bg stop.`,
 	].join("\n");
 }
 
@@ -165,11 +177,7 @@ export function promotedMessage(task: TaskRecord, tail: readonly string[]): stri
 		"Its exit will be reported automatically with the exit code and the end of the log; do not sleep or poll in bash waiting for it.",
 	);
 	if (task.timeout !== undefined) lines.push(`It is still killed when its ${task.timeout}-second timeout expires.`);
-	lines.push(
-		task.pgid
-			? `Stop it with \`kill -- -${task.pgid}\` (signals the whole process group).`
-			: "Its process group ID is unknown; the user can stop it with /bg stop.",
-	);
+	lines.push(`Stop it with \`task_stop({ id: "${task.id}" })\`, or the user can stop it with /bg stop.`);
 	const shown = boundedTail(tail);
 	if (shown.length > 0) {
 		lines.push("", `Output so far (last ${shown.length} line${shown.length === 1 ? "" : "s"}):`, codeBlock(shown.join("\n")));
@@ -194,7 +202,7 @@ function promotedToolMessage(task: TaskRecord, after: string): string {
 				];
 	lines.push(
 		`Its result will be reported automatically when it finishes and written to ${task.logPath}. Do not repeat the call or poll for it.`,
-		"The user can stop it with /bg stop.",
+		`Stop it with \`task_stop({ id: "${task.id}" })\`, or the user can stop it with /bg stop.`,
 	);
 	return lines.join("\n");
 }
@@ -232,7 +240,7 @@ export function checkMessage(
 			: newLines > 0
 				? ` (${newLines} new line${newLines === 1 ? "" : "s"} since the last check)`
 				: " (no new output since the last check)";
-	const stop = task.pgid ? `\`kill -- -${task.pgid}\`` : "the user's /bg stop";
+	const stop = `\`task_stop({ id: "${task.id}" })\``;
 	const lines = [
 		`Background task ${task.id} is still running after ${elapsed}${progress}.`,
 		`Check that it is progressing as expected. If it is stuck, failing, or no longer needed, stop it with ${stop} and adjust; if it looks fine, say so in one line and continue. Its exit is still reported automatically, so do not poll or sleep waiting for it.`,
@@ -256,25 +264,48 @@ export function previewLines(lines: readonly string[], count: number): string[] 
 	return lines.slice(-count).map((line) => clip(line, PREVIEW_LINE_CHARS));
 }
 
-function runningSummaryLines(running: readonly WaitRunningSummary[], includeTail: boolean): string[] {
+const MAX_PROGRESS_TAIL_BYTES = 8 * 1024;
+
+function isMonitorSummary(item: WaitSummary): item is WaitMonitorSummary {
+	return "kind" in item && item.kind === "mon";
+}
+
+function runningSummaryLines(running: readonly WaitSummary[], includeTail: boolean): string[] {
 	const lines: string[] = [];
-	for (const task of running) {
-		const elapsed = formatDuration(task.elapsedMs);
+	let tailBudget = MAX_PROGRESS_TAIL_BYTES;
+	for (const item of running) {
+		const elapsed = formatDuration(item.elapsedMs);
 		const delta =
-			task.newLines === undefined
+			item.newLines === undefined
 				? ""
-				: task.newLines > 0
-					? `, +${task.newLines} new line${task.newLines === 1 ? "" : "s"}`
+				: item.newLines > 0
+					? `, +${item.newLines} new line${item.newLines === 1 ? "" : "s"}`
 					: ", no new output";
-		const pgid = task.pgid ? `, pgid ${task.pgid}` : "";
+		if (isMonitorSummary(item)) {
+			const left = formatDuration(item.remainingMs);
+			const events = `${item.events} event${item.events === 1 ? "" : "s"}`;
+			lines.push(
+				`- ${item.id} (monitor running ${elapsed}, ${left} left, ${events}, ${item.lines} line${item.lines === 1 ? "" : "s"}${delta}): ${clip(item.description.trim().replace(/\s+/g, " "), 120)}`,
+			);
+			lines.push(`  stdout: ${item.logPath}`, `  stderr: ${item.stderrPath}`);
+			continue;
+		}
+		const pgid = item.pgid ? `, pgid ${item.pgid}` : "";
 		lines.push(
-			`- ${task.id} (running ${elapsed}, ${task.lines} line${task.lines === 1 ? "" : "s"}${delta}${pgid}): ${clip(task.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
+			`- ${item.id} (running ${elapsed}, ${item.lines} line${item.lines === 1 ? "" : "s"}${delta}${pgid}): ${clip(item.command.trim().replace(/\s*\n\s*/g, " ; "), COMMAND_CHARS)}`,
 		);
-		lines.push(`  Log: ${task.logPath}`);
+		lines.push(`  Log: ${item.logPath}`);
 		if (includeTail) {
-			const shown = boundedTail(task.tail);
+			const shown = boundedTail(item.tail);
 			if (shown.length > 0) {
-				lines.push(`  Output so far (last ${shown.length} line${shown.length === 1 ? "" : "s"}):`, codeBlock(shown.join("\n")));
+				const body = shown.join("\n");
+				const bytes = Buffer.byteLength(body);
+				if (bytes <= tailBudget) {
+					tailBudget -= bytes;
+					lines.push(`  Output so far (last ${shown.length} line${shown.length === 1 ? "" : "s"}):`, codeBlock(body));
+				} else {
+					lines.push(`  Output omitted to keep progress bounded; read ${item.logPath}.`);
+				}
 			} else {
 				lines.push("  No output so far.");
 			}
@@ -284,37 +315,67 @@ function runningSummaryLines(running: readonly WaitRunningSummary[], includeTail
 }
 
 export function waitInterruptedMessage(
-	running: readonly WaitRunningSummary[],
+	running: readonly WaitSummary[],
 	reason: "user" | "aborted" | "shutdown",
 ): string {
 	const header =
 		reason === "user"
 			? "Stopped waiting because a new user message arrived. Read and address the new user message first."
-			: "Stopped waiting; background tasks continue running in the background.";
-	if (running.length === 0) return header;
+			: reason === "shutdown"
+				? "Stopped waiting because the session is shutting down."
+				: "Stopped waiting; background tasks and monitors continue running in the background.";
+	if (reason === "shutdown" || running.length === 0) return header;
 	const lines = [
 		header,
 		"",
 		`Still running (${running.length}):`,
 		...runningSummaryLines(running, false),
 		"",
-		"Call `wait` again afterwards if you still want to wait for them (remains interruptible), or end your turn and their exit will wake you automatically.",
+		"Call `wait` again afterwards if you still want to wait for them (remains interruptible), or end your turn and their events or exit will wake you automatically.",
 	];
 	return lines.join("\n");
 }
 
-export function waitTimeoutMessage(waitedMs: number, running: readonly WaitRunningSummary[]): string {
+export function waitTimeoutMessage(waitedMs: number, running: readonly WaitSummary[]): string {
 	const lines = [
-		`Wait window elapsed after ${formatDuration(waitedMs)}; ${running.length} background task${running.length === 1 ? " is" : "s are"} still running.`,
+		`Wait window elapsed after ${formatDuration(waitedMs)}; ${running.length} background item${running.length === 1 ? " is" : "s are"} still running.`,
 		"",
 		...runningSummaryLines(running, true),
 		"",
-		"Call `wait` again to keep waiting, stop any stuck task with `kill -- -<pgid>`, or end your turn and its exit will wake you automatically.",
+		'Call `wait` again to keep waiting, stop any stuck item with `task_stop({ id: "<id>" })`, or end your turn and its events or exit will wake you automatically.',
 	];
 	return lines.join("\n");
 }
 
-export function waitIdleMessage(recent?: TaskRecord): string {
-	if (!recent) return "No background tasks are currently running.";
-	return `No background tasks are currently running. Most recent task: ${recent.id} ${outcomeText(recent)} (log: ${recent.logPath}).`;
+export function waitQueuedMessage(ids: readonly string[]): string {
+	return [
+		`A notification is already queued for ${ids.join(", ")}.`,
+		"End this tool call (or codemode script) without calling `wait` again so Pi can deliver the queued message first.",
+	].join("\n");
+}
+
+export function waitMissingMessage(id: string): string {
+	if (id.startsWith("sa-")) {
+		return `No background task or monitor with id ${id} in this session. For subagent jobs, use \`subagent_job({ id: "${id}", action: "wait" })\`.`;
+	}
+	return `No background task or monitor with id ${id} in this session.`;
+}
+
+export function taskStopMessage(id: string, state: "stopping" | "finished" | "missing"): string {
+	if (state === "stopping") return `Stop requested for ${id}.`;
+	if (state === "finished") return `${id} has already finished.`;
+	if (id.startsWith("sa-")) {
+		return `No background task or monitor with id ${id} in this session. For subagent jobs, use \`subagent_job({ id: "${id}", action: "cancel" })\`.`;
+	}
+	return `No background task or monitor with id ${id} in this session.`;
+}
+
+export function waitIdleMessage(
+	recent?: TaskRecord | { kind: "mon"; id: string; outcome: string; logPath: string },
+): string {
+	if (!recent) return "No background tasks or monitors are currently running.";
+	if ("kind" in recent) {
+		return `No background tasks or monitors are currently running. Most recent monitor: ${recent.id} ${recent.outcome} (stdout: ${recent.logPath}).`;
+	}
+	return `No background tasks or monitors are currently running. Most recent task: ${recent.id} ${outcomeText(recent)} (log: ${recent.logPath}).`;
 }

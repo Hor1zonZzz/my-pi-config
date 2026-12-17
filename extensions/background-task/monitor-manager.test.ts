@@ -75,6 +75,20 @@ test("a failing script reports unflushed lines and its stderr tail", async (t) =
 	assert.match(content, /Last stderr lines .*\n```text\nboom: no such file\n```/);
 });
 
+test("a new session does not inherit finished monitors or their event previews", async (t) => {
+	const { root, manager, start } = await fixture(t);
+	const monitor = await start("echo old");
+	await manager.whenDone(monitor.id);
+	assert.deepEqual(manager.snapshot(monitor.id)?.lastEvent, ["old"]);
+	await manager.shutdown();
+	manager.startSession({ sessionId: "s2", scratchpad: join(root, "next") });
+	assert.deepEqual(manager.list(), []);
+	assert.equal(manager.snapshot(monitor.id), undefined);
+	const next = await start("sleep 30");
+	assert.equal(next.id, monitor.id);
+	assert.deepEqual(manager.snapshot(next.id)?.lastEvent, []);
+});
+
 test("a monitor expires at its timeout and asks to be re-armed", async (t) => {
 	const { manager, start, ends } = await fixture(t);
 	const monitor = await start("sleep 30", 1000);
@@ -172,7 +186,7 @@ test("a monitor without stdout is reported once after the silence delay", async 
 	const content = silent()[0].message.content;
 	assert.match(content, /^Monitor mon-1 \(quiet watch\) has run for \d+s without printing a single stdout line/);
 	assert.match(content, /`\[p\]attern`/);
-	assert.match(content, /stop it with `kill -- -\d+`/);
+	assert.match(content, /stop it with `(?:kill -- -\d+|task_stop\(.*mon-1.*\))`/);
 	assert.match(content, /ssh: connect timed out/);
 });
 

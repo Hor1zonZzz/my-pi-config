@@ -155,6 +155,35 @@ test("a message held while Pi is busy without a run is sent once Pi is idle", as
 	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
 });
 
+test("pendingIds filters held and steered reports without acknowledging or duplicating them", () => {
+	const { sender, setIdle, sent } = setup();
+	setIdle(false);
+	const controller = new AbortController();
+	sender.onAgentStart(controller.signal);
+	const event = { ...makeMessage("mon-1"), customType: "monitor", details: { monitorId: "mon-1", kind: "event" } };
+	const check = { ...makeMessage("bg-1"), details: { taskId: "bg-1", kind: "check" } };
+	sender.send(event, WAKE);
+	sender.send(event, WAKE);
+	sender.send(check, WAKE);
+	sender.send(makeMessage("bg-quiet"), { triggerTurn: false });
+	controller.abort();
+	sender.send({ ...makeMessage("bg-2"), details: { taskId: "bg-2", kind: "exit" } }, WAKE);
+
+	assert.deepEqual(sender.pendingIds(), ["mon-1", "bg-1", "bg-2"]);
+	assert.deepEqual(sender.pendingIds(undefined, ["exit", "event"]), ["mon-1", "bg-2"]);
+	assert.deepEqual(sender.pendingIds("mon-1", ["silent"]), []);
+	assert.deepEqual(sender.pendingIds("bg-2"), ["bg-2"]);
+	sender.onMessageStart({ role: "custom", ...event });
+	assert.deepEqual(sender.pendingIds("mon-1"), ["mon-1"], "the other identical batch is still queued");
+	sender.onMessageStart({ role: "custom", ...event });
+	assert.deepEqual(sender.pendingIds("mon-1"), []);
+	sender.onAgentEnd(true);
+	setIdle(true);
+	sender.onAgentSettled(true);
+	assert.deepEqual(sent.slice(-2).map((entry) => entry.content), [check.content, makeMessage("bg-2").content]);
+	assert.deepEqual(sender.pendingIds(), []);
+});
+
 test("a session reset drops held and tracked messages", () => {
 	const { sent, sender, setIdle } = setup();
 	setIdle(false);
@@ -163,7 +192,9 @@ test("a session reset drops held and tracked messages", () => {
 	sender.send(makeMessage("bg-1"), WAKE);
 	controller.abort();
 	sender.send(makeMessage("bg-2"), WAKE);
+	assert.deepEqual(sender.pendingIds(), ["bg-1", "bg-2"]);
 	sender.reset("s2", { isIdle: () => true, abortClearsQueue: true });
+	assert.deepEqual(sender.pendingIds(), []);
 	sender.onAgentSettled(true);
 	assert.deepEqual(sent, [{ content: "Task bg-1 exited.", triggerTurn: true }]);
 });

@@ -26,6 +26,7 @@ import {
 	writeJsonAtomic,
 } from "./process.ts";
 import { touch } from "./scratchpad.ts";
+import type { WaitCoordinator } from "./wait-coordinator.ts";
 
 export const MONITOR_MESSAGE_TYPE = "monitor";
 export const MAX_RUNNING_MONITORS = 8;
@@ -106,6 +107,7 @@ async function readTail(path: string): Promise<string[]> {
  */
 export class MonitorManager {
 	private session?: SessionBinding;
+	private waits?: WaitCoordinator;
 	private readonly running = new Map<string, RunningMonitor>();
 	private finished: MonitorRecord[] = [];
 	/** The latest event lines of each monitor, running or finished, for snapshots. */
@@ -124,7 +126,12 @@ export class MonitorManager {
 		this.silentAfterMs = options.silentAfterMs ?? SILENT_AFTER_MS;
 	}
 
-	startSession(binding: SessionBinding): void {
+	startSession(binding: SessionBinding, waits?: WaitCoordinator): void {
+		this.waits?.interruptAll("shutdown");
+		this.waits = waits;
+		this.running.clear();
+		this.finished = [];
+		this.lastEvents.clear();
 		this.session = binding;
 		this.shuttingDown = false;
 		this.ids.reset();
@@ -184,6 +191,7 @@ export class MonitorManager {
 		await mkdir(dir, { recursive: true });
 		await touch(session.scratchpad).catch(() => {});
 		const id = await this.ids.reserve(dir);
+		if (this.shuttingDown || this.session !== session) throw new Error("Monitor session ended.");
 		const pidPath = join(dir, `${id}.pid`);
 		const metaPath = join(dir, `${id}.json`);
 		const record: MonitorRecord = {
@@ -314,6 +322,8 @@ export class MonitorManager {
 			const stderrTail = failed ? await readTail(record.stderrPath) : [];
 			await writeJsonAtomic(metaPath, record).catch(() => {});
 			await rm(pidPath, { force: true }).catch(() => {});
+			// A late finish must not remove a replacement session's monitor.
+			if (this.running.get(id)?.record !== record) return;
 			this.running.delete(id);
 			this.finished.push(record);
 			if (pending && pending.lines.length > 0) {
@@ -346,14 +356,16 @@ export class MonitorManager {
 
 	/** Kill every running monitor without notifying the model, then wait briefly for cleanup. */
 	async shutdown(): Promise<void> {
+		const session = this.session;
 		this.shuttingDown = true;
+		this.waits?.interruptAll("shutdown");
 		const pending = [...this.running.values()];
 		for (const monitor of pending) monitor.controller.abort("shutdown" satisfies MonitorStopReason);
 		await Promise.race([
 			Promise.allSettled(pending.map((monitor) => monitor.done)),
 			sleep(SHUTDOWN_WAIT_MS),
 		]);
-		this.session?.setStatus?.(undefined);
+		if (this.session === session) session?.setStatus?.(undefined);
 	}
 
 	private ownsSession(record: MonitorRecord): boolean {
@@ -361,12 +373,15 @@ export class MonitorManager {
 	}
 
 	private deliverEvent(record: MonitorRecord, batch: EventBatch): void {
+		if (!this.ownsSession(record) || this.running.get(record.id)?.record !== record) return;
 		this.lastEvents.set(`${record.sessionId}/${record.id}`, preview(batch.lines, "end"));
-		if (!this.ownsSession(record)) return;
+		const text = eventMessage(record, batch);
+		const lines = preview(batch.lines, "start");
+		if (this.waits?.offer({ kind: "monitor_event", eventKind: "event", monitor: { ...record }, text, preview: lines })) return;
 		this.trySend(
 			{
 				customType: MONITOR_MESSAGE_TYPE,
-				content: eventMessage(record, batch),
+				content: text,
 				display: true,
 				details: {
 					monitorId: record.id,
@@ -377,7 +392,7 @@ export class MonitorManager {
 					timeoutMs: record.timeoutMs,
 					firstLine: batch.firstLine,
 					lines: batch.lines.length,
-					preview: preview(batch.lines, "start"),
+					preview: lines,
 					logPath: record.logPath,
 				},
 			},
@@ -389,20 +404,24 @@ export class MonitorManager {
 	private async remindSilent(record: MonitorRecord, skip: () => boolean): Promise<void> {
 		if (skip()) return;
 		const stderrTail = await readTail(record.stderrPath);
-		if (skip() || !this.ownsSession(record)) return;
+		if (skip() || !this.ownsSession(record) || this.running.get(record.id)?.record !== record) return;
+		const elapsedMs = this.now() - record.startedAt;
+		const text = silentMessage(record, elapsedMs, stderrTail);
+		const lines = preview(stderrTail, "end");
+		if (this.waits?.offer({ kind: "monitor_event", eventKind: "silent", monitor: { ...record }, text, preview: lines })) return;
 		this.trySend(
 			{
 				customType: MONITOR_MESSAGE_TYPE,
-				content: silentMessage(record, this.now() - record.startedAt, stderrTail),
+				content: text,
 				display: true,
 				details: {
 					monitorId: record.id,
 					kind: "silent",
 					description: record.description,
 					pgid: record.pgid,
-					elapsedMs: this.now() - record.startedAt,
+					elapsedMs,
 					timeoutMs: record.timeoutMs,
-					stderrTail: preview(stderrTail, "end"),
+					stderrTail: lines,
 					logPath: record.logPath,
 					stderrPath: record.stderrPath,
 				},
@@ -413,6 +432,8 @@ export class MonitorManager {
 
 	private deliverFinal(record: MonitorRecord, pending: EventBatch | undefined, stderrTail: string[]): void {
 		if (record.stopReason === "shutdown" || !this.ownsSession(record)) return;
+		const text = finalMessage(record, pending, stderrTail);
+		if (this.waits?.offer({ kind: "monitor_ended", monitor: { ...record }, text, alreadyFinished: false })) return;
 		// A monitor stopped on purpose is reported without starting a new model turn.
 		const deliberate =
 			record.stopReason === "user" ||
@@ -420,7 +441,7 @@ export class MonitorManager {
 		this.trySend(
 			{
 				customType: MONITOR_MESSAGE_TYPE,
-				content: finalMessage(record, pending, stderrTail),
+				content: text,
 				display: true,
 				details: {
 					monitorId: record.id,

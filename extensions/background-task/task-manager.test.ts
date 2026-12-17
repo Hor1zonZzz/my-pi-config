@@ -395,7 +395,7 @@ test("reminds the model to check a task at every interval while it runs", async 
 	assert.ok(checks.length >= 2, `expected at least 2 checks, got ${checks.length}`);
 	for (const check of checks) assert.deepEqual(check.options, { deliverAs: "steer", triggerTurn: true });
 	assert.match(checks[0].message.content, /^Background task bg-1 is still running after \d+s\.\n/);
-	assert.match(checks[0].message.content, /stop it with `kill -- -\d+`/);
+	assert.match(checks[0].message.content, /stop it with `(?:kill -- -\d+|task_stop\(.*bg-1.*\))`/);
 	assert.equal(checks[0].message.details.newLines, undefined);
 	assert.ok(checks.slice(1).every((check) => typeof check.message.details.newLines === "number"));
 	const stalled = checks.find((check) => check.message.details.newLines === 0);
@@ -435,6 +435,20 @@ test("wait returns task completion directly and suppresses duplicate exit messag
 	if (again.kind !== "completed") return;
 	assert.equal(again.alreadyFinished, true);
 	assert.deepEqual(again.tail, ["done-from-wait"]);
+});
+
+test("a finished wait keeps all 30 tail lines independently of the UI preview", async (t) => {
+	const { root, manager } = await fixture(t);
+	const task = await manager.start("for i in {1..40}; do echo $i; done", root);
+	await manager.whenDone(task.id);
+	assert.equal(manager.snapshot(task.id)?.tail.length, 8);
+	const result = await manager.wait({ taskId: task.id });
+	assert.equal(result.kind, "completed");
+	if (result.kind !== "completed") return;
+	assert.equal(result.alreadyFinished, true);
+	assert.deepEqual(result.tail, Array.from({ length: 30 }, (_, i) => String(i + 11)));
+	result.tail.pop();
+	assert.equal(manager.waitSnapshot(task.id)?.tail.length, 30);
 });
 
 test("wait without an id resolves when any running background task finishes", async (t) => {
@@ -510,7 +524,8 @@ test("wait returns a progress snapshot when the wait window expires and handles 
 	if (timedOut.kind !== "timeout") return;
 	assert.equal(timedOut.running.length, 1);
 	assert.equal(timedOut.running[0].id, task.id);
-	assert.ok(timedOut.running[0].tail.includes("second"));
+	assert.equal(timedOut.running[0].kind, "bg");
+	if (timedOut.running[0].kind === "bg") assert.ok(timedOut.running[0].tail.includes("second"));
 	assert.equal(manager.stop(task.id), true);
 	await manager.whenDone(task.id);
 });

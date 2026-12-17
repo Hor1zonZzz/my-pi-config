@@ -1,10 +1,11 @@
 # Background Task
 
-Gives every Pi session its own scratchpad directory and adds three tools that run and coordinate shell commands and slow tool calls without blocking the user:
+Gives every Pi session its own scratchpad directory and adds four tools that run and coordinate shell commands and slow tool calls without blocking the user:
 
 - `background_task` reports a command once, when it exits.
-- `wait` parks waiting for a specific (or any) running background task—a `background_task` command, or a `bash` command or `grep` search that moved to the background—returning immediately on completion, on a new user steering message (without stopping the task), or after a bounded wait window (default 4m30s, just under a 5-minute prompt cache window) with a progress snapshot.
-- `monitor` delivers each stdout line of a watch script as an event while it runs, modeled on Claude Code's Monitor tool.
+- `monitor` delivers filtered stdout lines of a watch script in batches as events while it runs, modeled on Claude Code's Monitor tool.
+- `wait` parks waiting for the next `bg-N` completion or `mon-N` event batch, silent reminder, or end (either source when `id` is omitted)—returning immediately on a matching report (without duplicating the steer), on an already-queued notification, on a new user steering message (without stopping tasks or monitors), or after a bounded wait window (default 4m30s) with a progress snapshot.
+- `task_stop` stops any running `bg-N` background task or `mon-N` monitor in the session by ID, including backgrounded `grep` searches that have no process group.
 
 In TUI and RPC sessions it also takes over the built-in `bash` and `grep` tools: a call that is still running after 3 seconds (`PI_BASH_BACKGROUND_AFTER_MS`), or when a new user steering message arrives, moves to the background without being stopped, and its result is reported later. This is an extension-level version of the asynchronous tool calls described in Anthropic's [async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools) docs: Pi has no native running tool results, so the late result arrives as a `background-task` custom message instead of a second `tool_result`, which works with every provider.
 
@@ -26,7 +27,7 @@ background_task({ command: string, cwd?: string })
 - Returns immediately with the task ID (`bg-1`, `bg-2`, … per session), the process group ID, and the log path.
 - Combined stdout/stderr goes to `<scratchpad>/background/<id>.log`. Escape sequences and control characters are stripped, and carriage-return progress lines keep only their final state. The model reads the log with `read` or `tail`.
 - `<id>.json` records the command, working directory, times, process group, line count, and outcome, so the history survives a crash or restart.
-- The model stops a task with `kill -- -<pgid>`; the user stops one with `/bg stop <id>`.
+- The model stops a task with `task_stop({ id })`; the user stops one with `/bg stop <id>`.
 - At most 16 tasks run at once per session.
 
 ### Exit reports
@@ -36,7 +37,7 @@ When a task ends, a `background-task` custom message with the outcome, duration,
 | Outcome | Delivery |
 |---|---|
 | Normal exit (any code), failure to start, or an expired `bash` timeout | `deliverAs: "steer"`, `triggerTurn: true`: a busy agent sees it after its current step; an idle agent starts a new turn |
-| Terminated by `SIGTERM`, `SIGINT`, or `SIGHUP`, or stopped with `/bg stop` | `triggerTurn: false`: recorded for the next turn without waking the model |
+| Terminated by `SIGTERM`, `SIGINT`, or `SIGHUP`, or stopped with `task_stop({ id })` / `/bg stop` | `triggerTurn: false`: recorded for the next turn without waking the model |
 | Killed by session shutdown | not reported |
 
 ### Running checks
@@ -73,8 +74,8 @@ grep({ pattern: string, path?: string, glob?: string, ... })
 
 - The extension registers a `grep` tool built from Pi's own `createGrepToolDefinition()`, so the schema, `rg` invocation, truncation, and rendering stay those of the built-in tool. Only how long the call may hold the turn changes.
 - A search still running after `PI_BASH_BACKGROUND_AFTER_MS` (default 3 s), or when a new user steering message arrives, moves to background task `bg-N` under the same rules as a promoted `bash` command. The call returns at once with the task ID; the search keeps running, and when it finishes its result text is written to `<scratchpad>/background/<id>.log` and reported like a command's exit (`Background task bg-N (grep) finished …` with the end of the result), or returned directly to a parked `wait`.
-- A search that ends or fails before the threshold returns or fails exactly like the built-in tool. Esc stops it before promotion; afterwards only `/bg stop <id>` (or shutdown) does.
-- A promoted search has no process group, so it is stopped with `/bg stop`, not `kill`.
+- A search that ends or fails before the threshold returns or fails exactly like the built-in tool. Esc stops it before promotion; afterwards `task_stop({ id })`, `/bg stop <id>`, or shutdown stops it.
+- A promoted search has no process group, so it is stopped by ID via `task_stop({ id })` or `/bg stop`, not `kill`.
 - Like the `bash` takeover it is registered from `session_start` in UI sessions only, and stays inactive when `grep` was not active (Pi's default tool set leaves `grep` off).
 - Other tools are not wrapped: Pi lets an extension replace only built-in tools by name. `edit` and `write` would race with the model's next edits if moved to the background, and `read`, `find`, and `ls` finish fast.
 
@@ -84,15 +85,25 @@ grep({ pattern: string, path?: string, glob?: string, ... })
 wait({ id?: string, timeout_seconds?: number })
 ```
 
-- Modeled on Claude Code Code Mode's `Poll` wait loop: lets the model resume waiting for a specific background task (`id`) or any running background task (when `id` is omitted) after handling a mid-run user message or whenever the next step depends on the task's result.
-- Returns immediately when a matching task finishes—returning its full exit report directly and suppressing the duplicate `background-task` steer message.
-- Returns immediately when a new user steering message arrives (or if one is already queued), leaving all background tasks running so the model can answer the user and call `wait` again afterwards.
-- Pressing Esc during `wait` cancels only the wait; background tasks keep running and their exit reports still wake the session later.
-- Bounded by `timeout_seconds` (default `270`s = 4m30s, clamped to `1`–`600`s) so long waits return a progress snapshot with new line counts and output tail before a 5-minute prompt cache expires; the model can call `wait` again to keep waiting, stop a stuck task, or end its turn and let the exit report wake it automatically.
+- Unified wait backed by `WaitCoordinator`: waits for the next `bg-N` completion or `mon-N` event batch, silent reminder, or end (either source when `id` is omitted). For subagent jobs (`sa-N`), returns a hint pointing to `subagent_job`.
+- Returns immediately when a matching report arrives—delivering it directly and suppressing the duplicate steer message.
+- Returns immediately with a short `queued` notice if a matching notification is already queued in `AbortDeferredSender` (for example, earlier in the same codemode script), so the model ends the tool call to receive it instead of parking behind it.
+- Returns immediately when a new user steering message arrives (or while one is queued), leaving all tasks and monitors running so the model can answer the user and call `wait` again afterwards.
+- Pressing Esc during `wait` cancels only the wait; background tasks and monitors keep running and their reports still wake the session later.
+- Bounded by `timeout_seconds` (default `270`s = 4m30s, clamped to `1`–`600`s) so long waits return a bounded progress snapshot for both tasks and monitors; the model can call `wait` again, stop a stuck item with `task_stop({ id })`, or end its turn.
+
+## `task_stop`
+
+```ts
+task_stop({ id: string })
+```
+
+- Requests stopping a running `bg-N` background task or `mon-N` monitor in the current session by ID, reusing the same stop path as `/bg stop` and the footer panels (including backgrounded `grep` searches that have no PGID).
+- Stopping an already-finished ID in the session's history is idempotent; an unknown ID returns an error (with a `subagent_job({ id, action: "cancel" })` hint for `sa-N`).
 
 ## Print and JSON modes
 
-`pi -p` and `--mode json` dispose the session as soon as the agent settles, which would kill every background task and monitor without a report. Sessions without a UI (`ctx.hasUI` false) therefore keep the built-in synchronous `bash` and `grep` and deactivate `background_task`, `wait`, and `monitor`.
+`pi -p` and `--mode json` dispose the session as soon as the agent settles, which would kill every background task and monitor without a report. Sessions without a UI (`ctx.hasUI` false) therefore keep the built-in synchronous `bash` and `grep` and deactivate `background_task`, `wait`, `monitor`, and `task_stop`.
 
 ## `monitor`
 
@@ -106,7 +117,7 @@ monitor({ command: string, description: string, timeout_ms?: number, cwd?: strin
 - `timeout_ms` defaults to 5 minutes and is clamped to 1 second–30 minutes. At expiry the script is killed and the model is told to start a new monitor if it still needs the watch.
 - A monitor that sends 30 events or receives 300 lines within one minute is stopped for flooding, and the model is told to use a tighter filter.
 - A monitor that has printed no stdout line after 5 minutes is reported once (`details.kind: "silent"`, `deliverAs: "steer"`, `triggerTurn: true`) with the common causes of a silent script and up to the last 20 lines of its stderr, so the model can fix a broken script instead of waiting for the expiry. Monitors with a timeout of 5 minutes or less are not reminded.
-- The model stops a monitor with `kill -- -<pgid>`; the user stops one with `/bg stop <id>`.
+- The model stops a monitor with `task_stop({ id })`; the user stops one with `/bg stop <id>`.
 - At most 8 monitors run at once per session.
 - The tool's prompt guidelines cover choosing `background_task` for a single notification, per-line flushing (`grep --line-buffered`, no `head`), matching failure states as well as success, keeping event volume low, printing progress lines instead of only the final state, avoiding wrappers that hold output until their command exits, and `pgrep -f` patterns that match the shell running them.
 
@@ -117,7 +128,7 @@ Each monitor's end is reported once, with its outcome, event and line counts, an
 | Outcome | Delivery |
 |---|---|
 | Normal exit (any code), failure to start, expiry, or flood stop | `deliverAs: "steer"`, `triggerTurn: true` |
-| Terminated by `SIGTERM`, `SIGINT`, or `SIGHUP`, or stopped with `/bg stop` | `triggerTurn: false` |
+| Terminated by `SIGTERM`, `SIGINT`, or `SIGHUP`, or stopped with `task_stop({ id })` / `/bg stop` | `triggerTurn: false` |
 | Killed by session shutdown | not reported |
 
 Monitors follow the same lifecycle as background tasks: they survive Esc and are killed silently on `/new`, `/resume`, `/fork`, `/reload`, and quit. Events and reports are delivered only to the session that started the monitor.

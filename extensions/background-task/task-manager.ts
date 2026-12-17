@@ -4,16 +4,12 @@ import { join, resolve } from "node:path";
 import {
 	checkMessage,
 	completionMessage,
-	DEFAULT_WAIT_TIMEOUT_MS,
-	MAX_WAIT_TIMEOUT_MS,
-	MIN_WAIT_TIMEOUT_MS,
 	previewLines,
 	type PromotionReason,
 	signalFromExitCode,
 	type StopReason,
 	type TaskRecord,
 	TAIL_LINES,
-	type WaitRunningSummary,
 } from "./format.ts";
 import { OutputLog } from "./output-log.ts";
 import {
@@ -30,6 +26,9 @@ import {
 	writeJsonAtomic,
 } from "./process.ts";
 import { touch } from "./scratchpad.ts";
+import { WaitCoordinator, type WaitInterruptReason, type WaitOptions, type WaitResult } from "./wait-coordinator.ts";
+
+export type { WaitInterruptReason, WaitOptions, WaitResult } from "./wait-coordinator.ts";
 
 export type { CompletionMessage, ExecFn, SendFn, SessionBinding } from "./process.ts";
 
@@ -80,33 +79,6 @@ interface ForegroundRun {
 	controller: AbortController;
 	promoting: boolean;
 	promote: (reason: PromotionReason) => void;
-}
-
-export type WaitInterruptReason = "user" | "aborted" | "shutdown";
-
-export interface WaitOptions {
-	/** Specific task ID to wait for; omit to wait for any running background task. */
-	taskId?: string;
-	/** Max milliseconds to wait before returning a status snapshot (default 270000, clamped to 1000–600000). */
-	timeoutMs?: number;
-	/** Tool abort signal (Esc); cancels the wait without stopping any background task. */
-	signal?: AbortSignal;
-	/** If set, return immediately without parking (e.g. a user message is already queued). */
-	interruptImmediately?: "user";
-}
-
-export type WaitResult =
-	| { kind: "completed"; task: TaskRecord; tail: string[]; alreadyFinished: boolean }
-	| { kind: "interrupted"; reason: WaitInterruptReason; running: WaitRunningSummary[] }
-	| { kind: "timeout"; waitedMs: number; running: WaitRunningSummary[] }
-	| { kind: "idle"; recent?: TaskRecord }
-	| { kind: "missing"; taskId: string };
-
-interface TaskWaiter {
-	taskId?: string;
-	settled: boolean;
-	resolveCompleted: (task: TaskRecord, tail: string[]) => void;
-	interrupt: (reason: WaitInterruptReason) => void;
 }
 
 export type ForegroundResult =
@@ -182,8 +154,7 @@ export class BackgroundTaskManager {
 	private readonly running = new Map<string, RunningTask>();
 	/** `bash` commands still running in the foreground. */
 	private readonly foreground = new Set<ForegroundRun>();
-	/** Active `wait` callers parked on one or any running task. */
-	private readonly waiters = new Set<TaskWaiter>();
+	private waits?: WaitCoordinator;
 	private finished: TaskRecord[] = [];
 	/** The bounded output tail of finished tasks, for snapshots and `wait`. */
 	private readonly finishedTails = new Map<string, string[]>();
@@ -201,7 +172,12 @@ export class BackgroundTaskManager {
 		this.checkIntervalMs = options.checkIntervalMs ?? CHECK_INTERVAL_MS;
 	}
 
-	startSession(binding: SessionBinding): void {
+	startSession(binding: SessionBinding, waits = new WaitCoordinator(this, undefined, undefined, this.now)): void {
+		this.waits?.interruptAll("shutdown");
+		this.waits = waits;
+		this.running.clear();
+		this.finished = [];
+		this.finishedTails.clear();
 		this.session = binding;
 		this.shuttingDown = false;
 		this.ids.reset();
@@ -222,18 +198,22 @@ export class BackgroundTaskManager {
 		return [...this.running.keys()];
 	}
 
-	/** The current state of a task of this session, or undefined for an unknown ID. */
+	/** Display previews must not truncate the tail returned by wait. */
 	snapshot(id: string): TaskSnapshot | undefined {
+		const snapshot = this.waitSnapshot(id);
+		return snapshot && { record: snapshot.record, tail: previewLines(snapshot.tail, PREVIEW_LINES) };
+	}
+
+	waitSnapshot(id: string): TaskSnapshot | undefined {
 		const running = this.running.get(id);
 		if (running) {
 			return {
 				record: { ...running.record, lines: running.output.lineCount },
-				tail: previewLines(running.output.tail, PREVIEW_LINES),
+				tail: [...running.output.tail],
 			};
 		}
-		// IDs restart in every session, so only this session's finished tasks match.
-		const record = this.finished.find((task) => task.id === id && task.sessionId === this.session?.sessionId);
-		return record ? { record: { ...record }, tail: previewLines(this.finishedTails.get(id) ?? [], PREVIEW_LINES) } : undefined;
+		const record = this.finished.find((task) => task.id === id);
+		return record ? { record: { ...record }, tail: [...(this.finishedTails.get(id) ?? [])] } : undefined;
 	}
 
 	/** Resolves when the task has finished and its completion has been handled. */
@@ -265,6 +245,7 @@ export class BackgroundTaskManager {
 		await mkdir(taskDir, { recursive: true });
 		await touch(session.scratchpad).catch(() => {});
 		const id = await this.ids.reserve(taskDir);
+		if (this.shuttingDown || this.session !== session) throw new Error("Background task session ended.");
 		const logPath = join(taskDir, `${id}.log`);
 		const pidPath = join(taskDir, `${id}.pid`);
 		const metaPath = join(taskDir, `${id}.json`);
@@ -280,9 +261,7 @@ export class BackgroundTaskManager {
 		};
 
 		const run = this.launch(command, directory, pidPath, logPath, {});
-		const done = this.track(record, run, pidPath, metaPath);
-		this.running.set(id, { record, controller: run.controller, output: run.output, done });
-		this.updateStatus();
+		this.track(session, record, run, pidPath, metaPath);
 
 		// A quick command may finish first; its completion handler then records the ID.
 		const pgid = await waitForPid(pidPath, () => run.ended, this.now);
@@ -291,161 +270,18 @@ export class BackgroundTaskManager {
 		return { ...record };
 	}
 
-	/** Whether any `wait` call is currently parked waiting for a task. */
+	/** Existing bg-only callers use the same session coordinator as the combined tools. */
 	hasWaiters(): boolean {
-		for (const waiter of this.waiters) {
-			if (!waiter.settled) return true;
-		}
-		return false;
+		return this.waits?.hasWaiters() ?? false;
 	}
 
-	/**
-	 * Wake every parked `wait` call without stopping any background task (e.g. when
-	 * a new user message arrives). Returns how many waiters were signaled.
-	 */
 	interruptWaiters(reason: WaitInterruptReason = "user"): number {
-		let count = 0;
-		for (const waiter of [...this.waiters]) {
-			if (waiter.settled) continue;
-			count += 1;
-			waiter.interrupt(reason);
-		}
-		return count;
+		return this.waits?.interruptAll(reason) ?? 0;
 	}
 
-	/**
-	 * Park until the named background task (or any running background task when `taskId` is
-	 * omitted) finishes, a new user steering message interrupts the wait, `signal` aborts, or
-	 * `timeoutMs` elapses. When a task finishes while a waiter is waiting on it, the completion
-	 * is returned directly and no duplicate exit message is sent to the session.
-	 */
 	async wait(options: WaitOptions = {}): Promise<WaitResult> {
-		const rawTimeout = options.timeoutMs;
-		if (rawTimeout !== undefined && (!Number.isFinite(rawTimeout) || rawTimeout <= 0)) {
-			throw new Error("Invalid timeout: must be a positive finite number of seconds.");
-		}
-		const timeoutMs =
-			rawTimeout === undefined
-				? DEFAULT_WAIT_TIMEOUT_MS
-				: Math.min(Math.max(Math.floor(rawTimeout), MIN_WAIT_TIMEOUT_MS), MAX_WAIT_TIMEOUT_MS);
-
-		if (options.taskId !== undefined) {
-			if (!this.running.has(options.taskId)) {
-				const done = this.finished.find(
-					(task) => task.id === options.taskId && task.sessionId === this.session?.sessionId,
-				);
-				if (done) {
-					return {
-						kind: "completed",
-						task: { ...done },
-						tail: [...(this.finishedTails.get(done.id) ?? [])],
-						alreadyFinished: true,
-					};
-				}
-				return { kind: "missing", taskId: options.taskId };
-			}
-		} else if (this.running.size === 0) {
-			const recent = [...this.finished]
-				.reverse()
-				.find((task) => task.sessionId === this.session?.sessionId);
-			return { kind: "idle", recent: recent ? { ...recent } : undefined };
-		}
-
-		const baselineLines = new Map<string, number>();
-		for (const task of this.targetTasks(options.taskId)) {
-			baselineLines.set(task.record.id, task.output.lineCount);
-		}
-		if (this.shuttingDown) {
-			return { kind: "interrupted", reason: "shutdown", running: this.runningSummaries(options.taskId, baselineLines) };
-		}
-		if (options.signal?.aborted) {
-			return { kind: "interrupted", reason: "aborted", running: this.runningSummaries(options.taskId, baselineLines) };
-		}
-		if (options.interruptImmediately) {
-			return {
-				kind: "interrupted",
-				reason: options.interruptImmediately,
-				running: this.runningSummaries(options.taskId, baselineLines),
-			};
-		}
-
-		const startedAt = this.now();
-		return await new Promise<WaitResult>((resolveWait) => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const cleanup = () => {
-				if (timer !== undefined) clearTimeout(timer);
-				timer = undefined;
-				options.signal?.removeEventListener("abort", onAbort);
-				this.waiters.delete(waiter);
-			};
-			const waiter: TaskWaiter = {
-				taskId: options.taskId,
-				settled: false,
-				resolveCompleted: (task, tail) => {
-					if (waiter.settled) return;
-					waiter.settled = true;
-					cleanup();
-					resolveWait({ kind: "completed", task, tail, alreadyFinished: false });
-				},
-				interrupt: (reason) => {
-					if (waiter.settled) return;
-					waiter.settled = true;
-					cleanup();
-					resolveWait({
-						kind: "interrupted",
-						reason,
-						running: this.runningSummaries(options.taskId, baselineLines),
-					});
-				},
-			};
-			const onAbort = () => waiter.interrupt("aborted");
-			this.waiters.add(waiter);
-			options.signal?.addEventListener("abort", onAbort, { once: true });
-			timer = setTimeout(() => {
-				if (waiter.settled) return;
-				waiter.settled = true;
-				cleanup();
-				resolveWait({
-					kind: "timeout",
-					waitedMs: this.now() - startedAt,
-					running: this.runningSummaries(options.taskId, baselineLines),
-				});
-			}, timeoutMs);
-			timer.unref?.();
-		});
-	}
-
-	private hasWaiterFor(taskId: string): boolean {
-		for (const waiter of this.waiters) {
-			if (!waiter.settled && (waiter.taskId === undefined || waiter.taskId === taskId)) return true;
-		}
-		return false;
-	}
-
-	private targetTasks(taskId: string | undefined): RunningTask[] {
-		if (taskId !== undefined) {
-			const one = this.running.get(taskId);
-			return one ? [one] : [];
-		}
-		return [...this.running.values()].sort((a, b) => a.record.startedAt - b.record.startedAt);
-	}
-
-	private runningSummaries(taskId: string | undefined, baselineLines: Map<string, number>): WaitRunningSummary[] {
-		const now = this.now();
-		return this.targetTasks(taskId).map((task) => {
-			const lineCount = task.output.lineCount;
-			const base = baselineLines.get(task.record.id);
-			return {
-				id: task.record.id,
-				command: task.record.command,
-				pgid: task.record.pgid,
-				logPath: task.record.logPath,
-				elapsedMs: Math.max(0, now - task.record.startedAt),
-				lines: lineCount,
-				newLines: base === undefined ? undefined : Math.max(0, lineCount - base),
-				tail: [...task.output.tail],
-			};
-		});
+		if (!this.waits) return { kind: "idle" };
+		return this.waits.wait(options);
 	}
 
 	/** Whether any `bash` command is currently waiting in the foreground. */
@@ -560,9 +396,7 @@ export class BackgroundTaskManager {
 				pgid: await readPid(pidPath),
 			};
 			this.foreground.delete(entry);
-			const done = this.track(record, run, pidPath, metaPath);
-			this.running.set(id, { record, controller: run.controller, output: run.output, done });
-			this.updateStatus();
+			this.track(session, record, run, pidPath, metaPath);
 			if (record.pgid === undefined) {
 				record.pgid ??= await waitForPid(pidPath, () => run.ended, this.now);
 			}
@@ -692,9 +526,7 @@ export class BackgroundTaskManager {
 				tool,
 			};
 			this.foreground.delete(entry);
-			const done = this.track(record, run, pidPath, metaPath);
-			this.running.set(id, { record, controller, output, done });
-			this.updateStatus();
+			this.track(session, record, run, pidPath, metaPath);
 			await writeJsonAtomic(metaPath, record).catch(() => {});
 			return { promoted: true, task: { ...record }, tail: [] };
 		}
@@ -757,9 +589,9 @@ export class BackgroundTaskManager {
 	}
 
 	/** Record a running task's end, persist it, and report it to its session. */
-	private track(record: TaskRecord, run: Launched, pidPath: string, metaPath: string): Promise<void> {
+	private track(session: SessionBinding, record: TaskRecord, run: Launched, pidPath: string, metaPath: string): void {
 		const cancelChecks = this.scheduleChecks(record, run);
-		return run.execution.then(async (result) => {
+		const done = run.execution.then(async (result) => {
 			cancelChecks();
 			run.output.end();
 			await closeStream(run.stream);
@@ -782,6 +614,9 @@ export class BackgroundTaskManager {
 			record.pgid ??= await readPid(pidPath);
 			await writeJsonAtomic(metaPath, record).catch(() => {});
 			await rm(pidPath, { force: true }).catch(() => {});
+			// Shutdown only waits briefly. A late callback must not delete or wake
+			// a new session's task with the same short ID.
+			if (this.running.get(record.id)?.record !== record) return;
 			this.running.delete(record.id);
 			this.finished.push(record);
 			this.finishedTails.set(record.id, [...run.output.tail]);
@@ -790,19 +625,23 @@ export class BackgroundTaskManager {
 				if (dropped) this.finishedTails.delete(dropped.id);
 			}
 			this.updateStatus();
-			let consumedByWaiter = false;
-			if (!this.shuttingDown && record.stopReason !== "shutdown") {
-				for (const waiter of [...this.waiters]) {
-					if (waiter.settled) continue;
-					if (waiter.taskId !== undefined && waiter.taskId !== record.id) continue;
-					consumedByWaiter = true;
-					waiter.resolveCompleted({ ...record }, [...run.output.tail]);
-				}
-			}
-			if (!consumedByWaiter) {
-				this.deliver(record, run.output.tail);
-			}
+			if (this.shuttingDown || record.stopReason === "shutdown") return;
+			const claimed = this.waits?.offer({
+				kind: "completed",
+				task: { ...record },
+				tail: [...run.output.tail],
+				alreadyFinished: false,
+			});
+			if (!claimed) this.deliver(record, run.output.tail);
 		});
+		// Promotion awaits file operations. If the session changed meanwhile,
+		// finish the old log above but never register the task in the new session.
+		if (this.session !== session || this.shuttingDown) {
+			run.controller.abort("shutdown" satisfies StopReason);
+			return;
+		}
+		this.running.set(record.id, { record, controller: run.controller, output: run.output, done });
+		this.updateStatus();
 	}
 
 	/**
@@ -822,9 +661,9 @@ export class BackgroundTaskManager {
 		};
 		const remind = () => {
 			timer = undefined;
-			if (run.ended || run.controller.signal.aborted) return;
+			if (run.ended || run.controller.signal.aborted || this.running.get(record.id)?.record !== record) return;
 			const lineCount = run.output.lineCount;
-			if (this.hasWaiterFor(record.id)) {
+			if (this.waits?.hasWaiterFor(record.id)) {
 				linesAtLastCheck = lineCount;
 				schedule();
 				return;
@@ -885,6 +724,7 @@ export class BackgroundTaskManager {
 
 	/** Kill every running task without notifying the model, then wait briefly for cleanup. */
 	async shutdown(): Promise<void> {
+		const session = this.session;
 		this.shuttingDown = true;
 		this.interruptWaiters("shutdown");
 		for (const entry of this.foreground) entry.controller.abort("shutdown" satisfies StopReason);
@@ -894,7 +734,7 @@ export class BackgroundTaskManager {
 			Promise.allSettled(pending.map((task) => task.done)),
 			sleep(SHUTDOWN_WAIT_MS),
 		]);
-		this.session?.setStatus?.(undefined);
+		if (this.session === session) session?.setStatus?.(undefined);
 	}
 
 	private deliver(record: TaskRecord, tail: readonly string[]): void {

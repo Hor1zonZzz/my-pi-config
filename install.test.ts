@@ -26,7 +26,7 @@ async function createTestHarness(t: test.TestContext) {
 	const agent = join(root, "agent");
 	const bin = join(root, "bin");
 	await Promise.all([mkdir(repo), mkdir(agent), mkdir(bin)]);
-	for (const path of ["install.sh", "install-cli.mjs", "settings.json", "extensions", "prompts", "skills"]) {
+	for (const path of ["install.sh", "install-cli.mjs", "settings.json", "extensions", "prompts"]) {
 		await cp(join(REPO_ROOT, path), join(repo, path), {
 			recursive: true,
 			filter: (src) => !src.includes("/engine/target"),
@@ -80,6 +80,9 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const mplDir = join(agent, "extensions", "mpl");
 	await mkdir(mplDir, { recursive: true });
 	await writeFile(join(mplDir, "old.ts"), "previous mpl");
+	await mkdir(join(agent, "extensions", "herdr"), { recursive: true });
+	await mkdir(join(agent, "skills", "herdr"), { recursive: true });
+	await mkdir(join(agent, "skills", "herdr-pi-reference"), { recursive: true });
 
 	const deviceId = "00000000-0000-4000-8000-000000000001";
 	await writeFile(
@@ -92,7 +95,7 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 			defaultTools: ["+codemode"],
 			codemode: { mode: "only" },
 			subagents: { legacy: true },
-			packages: ["npm:my-custom-third-party-plugin"],
+			packages: ["npm:@ogulcancelik/pi-herdr", "npm:my-custom-third-party-plugin"],
 		}),
 	);
 	// The installer must leave local credentials and the user's models.json untouched.
@@ -101,9 +104,12 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 
 	const output = runInstall();
 
-	// Retired mpl is backed up and removed; inline-chart is installed.
+	// Retired mpl and herdr paths are backed up and removed; inline-chart is installed.
 	const extNames = await readdir(join(agent, "extensions"));
 	assert.ok(!extNames.includes("mpl"));
+	assert.ok(!extNames.includes("herdr"));
+	assert.equal(existsSync(join(agent, "skills", "herdr")), false);
+	assert.equal(existsSync(join(agent, "skills", "herdr-pi-reference")), false);
 	assert.ok(extNames.includes("inline-chart"));
 	assert.ok(extNames.includes("subagents"));
 	const [backup] = await readdir(join(agent, "backups"));
@@ -138,6 +144,7 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 	const packages = installed.packages.map((entry: string | { source: string }) =>
 		typeof entry === "string" ? entry : entry.source,
 	);
+	assert.ok(!packages.includes("npm:@ogulcancelik/pi-herdr"));
 	for (const source of [
 		"git:github.com/badlogic/pi-subagent",
 		"npm:@earendil-works/pi-voice",
@@ -150,25 +157,20 @@ test("default non-TTY install preserves Pi's ChatGPT deviceId and local default 
 });
 
 test("--only installs selected items only, skips unrelated bundles/updates, and sync-removes unselected repo items", async (t) => {
-	const { agent, gitLog, piLog, runInstall } = await createTestHarness(t);
+	const { agent, piLog, runInstall } = await createTestHarness(t);
 
 	// First install everything
 	runInstall(["--all"]);
-	assert.ok(existsSync(join(agent, "extensions", "herdr")));
-	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
 	assert.ok(existsSync(join(agent, "extensions", "subagents", "index.ts")));
 	assert.ok(existsSync(join(agent, "extensions", "subagents", "agents", "worker.md")));
 
 	// Reset logs, then sync to only btw + notify + understand
-	await rm(gitLog, { force: true });
 	await rm(piLog, { force: true });
 	runInstall(["--only", "btw,notify,understand"]);
 
 	assert.deepEqual((await readdir(join(agent, "extensions"))).sort(), ["btw", "notify.ts"]);
 	assert.deepEqual((await readdir(join(agent, "prompts"))).sort(), ["understand.md"]);
-	assert.equal(existsSync(join(agent, "skills", "herdr")), false);
-	assert.equal(existsSync(join(agent, "skills", "herdr-pi-reference")), false);
-	assert.equal(existsSync(gitLog), false, "herdr skill sync must not run when herdr is unselected");
+	assert.equal(existsSync(join(agent, "bin", "subagent")), false);
 	assert.equal(existsSync(piLog), false, "pi update must not run when no latest packages are selected");
 
 	const settings = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
@@ -178,33 +180,35 @@ test("--only installs selected items only, skips unrelated bundles/updates, and 
 test("bundled components install and remove their coupled artifacts together", async (t) => {
 	const { agent, piLog, runInstall } = await createTestHarness(t);
 
-	// Install the herdr bundle and one latest-tracking package only
-	runInstall(["--only", "herdr,pi-emphasis"]);
+	// Install the subagents bundle and one latest-tracking package only
+	runInstall(["--only", "subagents,pi-emphasis"]);
 
-	assert.deepEqual(await readdir(join(agent, "extensions")), ["herdr"]);
-	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
-	assert.ok(existsSync(join(agent, "skills", "herdr-pi-reference", "SKILL.md")));
+	assert.deepEqual(await readdir(join(agent, "extensions")), ["subagents"]);
+	assert.equal(await readlink(join(agent, "bin", "subagent")), "../git/github.com/badlogic/pi-subagent/subagent.ts");
 
 	const settings = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
-	assert.deepEqual(settings.packages, ["npm:@ogulcancelik/pi-herdr", "git:github.com/johnlindquist/pi-emphasis"]);
+	assert.deepEqual(settings.packages, [
+		{ source: "git:github.com/badlogic/pi-subagent", skills: [] },
+		"git:github.com/johnlindquist/pi-emphasis",
+	]);
 	assert.deepEqual((await readFile(piLog, "utf8")).trim().split("\n"), [
+		`${agent} |update --extension git:github.com/badlogic/pi-subagent --no-approve`,
 		`${agent} |update --extension git:github.com/johnlindquist/pi-emphasis --no-approve`,
 	]);
 
-	// Incrementally --add memory + prompts without disturbing herdr or pi-emphasis
+	// Incrementally --add memory + prompts without disturbing subagents or pi-emphasis
 	await rm(piLog, { force: true });
 	runInstall(["--add", "memory,prompts"]);
 
-	assert.deepEqual((await readdir(join(agent, "extensions"))).sort(), ["herdr", "memory"]);
+	assert.deepEqual((await readdir(join(agent, "extensions"))).sort(), ["memory", "subagents"]);
 	assert.deepEqual((await readdir(join(agent, "prompts"))).sort(), ["explore-understand.md", "understand.md"]);
-	assert.ok(existsSync(join(agent, "skills", "herdr", "SKILL.md")));
+	assert.ok(lstatSync(join(agent, "bin", "subagent")).isSymbolicLink());
 	assert.equal(existsSync(piLog), false);
 
-	// --remove herdr removes all coupled herdr pieces while keeping memory, prompts, and pi-emphasis
-	runInstall(["--remove", "herdr"]);
+	// --remove subagents removes all coupled subagents pieces while keeping memory, prompts, and pi-emphasis
+	runInstall(["--remove", "subagents"]);
 	assert.deepEqual(await readdir(join(agent, "extensions")), ["memory"]);
-	assert.equal(existsSync(join(agent, "skills", "herdr")), false);
-	assert.equal(existsSync(join(agent, "skills", "herdr-pi-reference")), false);
+	assert.equal(existsSync(join(agent, "bin", "subagent")), false);
 	const afterRemove = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
 	assert.deepEqual(afterRemove.packages, ["git:github.com/johnlindquist/pi-emphasis"]);
 });
@@ -213,7 +217,6 @@ test("--list and --help exit cleanly without modifying agent dir or creating bac
 	const { agent, runInstall } = await createTestHarness(t);
 
 	const listOut = runInstall(["--list"]);
-	assert.match(listOut, /herdr/);
 	assert.match(listOut, /\[套装\]/);
 	assert.match(listOut, /subagents/);
 	assert.match(listOut, /pi-subagent/);
@@ -226,15 +229,15 @@ test("--list and --help exit cleanly without modifying agent dir or creating bac
 });
 
 test("CLI parsing, plan resolution, settings merge, and display width unit checks", () => {
-	const p1 = parseCliArgs(["--all", "--exclude", "herdr,prompts"]);
-	const plan1 = resolveNonInteractivePlan(p1, { isTTY: true, installedIds: new Set(["herdr", "btw"]) });
+	const p1 = parseCliArgs(["--all", "--exclude", "subagents,prompts"]);
+	const plan1 = resolveNonInteractivePlan(p1, { isTTY: true, installedIds: new Set(["subagents", "btw"]) });
 	assert.ok(plan1);
 	assert.equal(plan1.mode, "sync");
-	assert.ok(!plan1.install.includes("herdr"));
+	assert.ok(!plan1.install.includes("subagents"));
 	assert.ok(!plan1.install.includes("understand"));
 	assert.ok(!plan1.install.includes("explore-understand"));
 	assert.ok(plan1.install.includes("btw"));
-	assert.deepEqual(plan1.removingInstalled, ["herdr"]);
+	assert.deepEqual(plan1.removingInstalled, ["subagents"]);
 
 	// Interactive TTY with no flags defers to TUI (returns null)
 	const pEmpty = parseCliArgs([]);

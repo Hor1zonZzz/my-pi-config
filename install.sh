@@ -2,10 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HERDR_SKILL_REPO="https://github.com/ogulcancelik/herdr.git"
-HERDR_SKILL_REF="master"
-HERDR_SKILL_CACHE_DIR="$ROOT_DIR/skills/herdr"
-HERDR_PI_REFERENCE_SKILL_DIR="$ROOT_DIR/extensions/herdr/skills/herdr-pi-reference"
 # Pi checks out git: packages from settings.json under <agent-dir>/git/<host>/<path>.
 SUBAGENT_CLI_TARGET="../git/github.com/badlogic/pi-subagent/subagent.ts"
 AGENT_DIR="${PI_CODING_AGENT_DIR:-${PI_AGENT_DIR:-$HOME/.pi/agent}}"
@@ -46,19 +42,6 @@ if [[ "$PLAN_ACTION" != "apply" ]]; then
 	exit 0
 fi
 
-has_install_item() {
-	local target="$1" item
-	if [[ ${#INSTALL_ITEMS[@]} -eq 0 ]]; then
-		return 1
-	fi
-	for item in "${INSTALL_ITEMS[@]}"; do
-		if [[ "$item" == "$target" ]]; then
-			return 0
-		fi
-	done
-	return 1
-}
-
 backup_path() {
 	local relative="$1"
 	local source="$AGENT_DIR/$relative"
@@ -83,62 +66,6 @@ update_selected_packages() {
 			printf 'Warning: could not update %s; keeping the installed version.\n' "$source" >&2
 		fi
 	done
-}
-
-sync_herdr_skill() {
-	local checkout_dir candidate downloaded="false"
-
-	if command -v git >/dev/null 2>&1; then
-		checkout_dir="$(mktemp -d "${TMPDIR:-/tmp}/pi-herdr-skill.XXXXXX")"
-		if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --branch "$HERDR_SKILL_REF" "$HERDR_SKILL_REPO" "$checkout_dir/repo"; then
-			candidate="$checkout_dir/repo/skills/herdr/SKILL.md"
-			if [[ ! -s "$candidate" ]]; then
-				candidate="$checkout_dir/repo/SKILL.md"
-			fi
-			if [[ -s "$candidate" ]]; then
-				mkdir -p "$HERDR_SKILL_CACHE_DIR"
-				cp "$candidate" "$HERDR_SKILL_CACHE_DIR/SKILL.md.tmp"
-				mv "$HERDR_SKILL_CACHE_DIR/SKILL.md.tmp" "$HERDR_SKILL_CACHE_DIR/SKILL.md"
-				downloaded="true"
-			else
-				printf 'Warning: Herdr repository did not contain a non-empty SKILL.md; using cache if available.\n' >&2
-			fi
-		else
-			printf 'Warning: Could not update the Herdr skill; using cache if available.\n' >&2
-		fi
-		rm -rf "$checkout_dir"
-	else
-		printf 'Warning: git is unavailable; using cached Herdr skill if available.\n' >&2
-	fi
-
-	if [[ ! -s "$HERDR_SKILL_CACHE_DIR/SKILL.md" ]]; then
-		printf 'Error: Herdr skill could not be downloaded and no cached SKILL.md exists.\n' >&2
-		return 1
-	fi
-
-	if [[ "$downloaded" == "true" ]]; then
-		printf 'Synchronized Herdr skill from %s@%s\n' "$HERDR_SKILL_REPO" "$HERDR_SKILL_REF"
-	else
-		printf 'Using cached Herdr skill from %s\n' "$HERDR_SKILL_CACHE_DIR/SKILL.md"
-	fi
-}
-
-install_herdr_skill() {
-	local staging_dir destination_dir
-	destination_dir="$AGENT_DIR/skills/herdr"
-	staging_dir="$(mktemp -d "$AGENT_DIR/skills/.herdr.XXXXXX")"
-	cp "$HERDR_SKILL_CACHE_DIR/SKILL.md" "$staging_dir/SKILL.md"
-	rm -rf "$destination_dir"
-	mv "$staging_dir" "$destination_dir"
-}
-
-install_herdr_pi_reference_skill() {
-	local staging_dir destination_dir
-	destination_dir="$AGENT_DIR/skills/herdr-pi-reference"
-	staging_dir="$(mktemp -d "$AGENT_DIR/skills/.herdr-pi-reference.XXXXXX")"
-	cp -R "$HERDR_PI_REFERENCE_SKILL_DIR/." "$staging_dir/"
-	rm -rf "$destination_dir"
-	mv "$staging_dir" "$destination_dir"
 }
 
 install_inline_chart_extension() {
@@ -204,12 +131,6 @@ install_component() {
 			# The pi-subagent CLI the extension wraps; Pi puts <agent-dir>/bin on the bash PATH.
 			ln -sfn "$SUBAGENT_CLI_TARGET" "$AGENT_DIR/bin/subagent"
 			;;
-		herdr)
-			rm -rf "$AGENT_DIR/extensions/herdr"
-			cp -R "$ROOT_DIR/extensions/herdr" "$AGENT_DIR/extensions/herdr"
-			install_herdr_skill
-			install_herdr_pi_reference_skill
-			;;
 		inline-chart)
 			rm -rf "$AGENT_DIR/extensions/mpl"
 			install_inline_chart_extension
@@ -240,9 +161,6 @@ remove_component() {
 			rm -rf "$AGENT_DIR/extensions/subagents"
 			rm -f "$AGENT_DIR/bin/subagent"
 			;;
-		herdr)
-			rm -rf "$AGENT_DIR/extensions/herdr" "$AGENT_DIR/skills/herdr" "$AGENT_DIR/skills/herdr-pi-reference"
-			;;
 		notify|questionnaire|tps)
 			rm -f "$AGENT_DIR/extensions/$id.ts"
 			;;
@@ -258,11 +176,6 @@ remove_component() {
 			;;
 	esac
 }
-
-# Refresh Herdr skill cache before mutating the target directory when herdr is selected.
-if has_install_item "herdr"; then
-	sync_herdr_skill
-fi
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="$AGENT_DIR/backups/my-pi-config-$TIMESTAMP"
@@ -287,7 +200,7 @@ mkdir -p "$AGENT_DIR/extensions" "$AGENT_DIR/prompts" "$AGENT_DIR/skills" "$AGEN
 		rm -f "$AGENT_DIR/prompts/$name.md"
 	done
 	rm -f "$AGENT_DIR/extensions/question.ts" "$AGENT_DIR/extensions/preset.ts" "$AGENT_DIR/extensions/tools.ts" "$AGENT_DIR/extensions/herdr-integration-check.ts" "$AGENT_DIR/prompts/explore-and-gather.md" "$AGENT_DIR/subagent-settings.json" "$AGENT_DIR/codex-fast.json"
-	rm -rf "$AGENT_DIR/extensions/mpl" "$AGENT_DIR/extensions/rex-chart" "$AGENT_DIR/extensions/skills-manager" "$AGENT_DIR/extensions/sidebar-tui" "$AGENT_DIR/extensions/pi-config-manager" "$AGENT_DIR/extensions/herdr-background-monitor" "$AGENT_DIR/extensions/subagent" "$AGENT_DIR/extensions/preset" "$AGENT_DIR/extensions/plan-mode" "$AGENT_DIR/extensions/code-mode" "$AGENT_DIR/extensions/hairline" "$AGENT_DIR/extensions/codex-fast-toggle" "$AGENT_DIR/extensions/codex-server-compaction" "$AGENT_DIR/extensions/codex-accounts" "$AGENT_DIR/skills/preset-settings" "$AGENT_DIR/git/github.com/algal/pi-openai-server-compaction"
+	rm -rf "$AGENT_DIR/extensions/mpl" "$AGENT_DIR/extensions/rex-chart" "$AGENT_DIR/extensions/skills-manager" "$AGENT_DIR/extensions/sidebar-tui" "$AGENT_DIR/extensions/pi-config-manager" "$AGENT_DIR/extensions/herdr" "$AGENT_DIR/extensions/herdr-background-monitor" "$AGENT_DIR/extensions/subagent" "$AGENT_DIR/extensions/preset" "$AGENT_DIR/extensions/plan-mode" "$AGENT_DIR/extensions/code-mode" "$AGENT_DIR/extensions/hairline" "$AGENT_DIR/extensions/codex-fast-toggle" "$AGENT_DIR/extensions/codex-server-compaction" "$AGENT_DIR/extensions/codex-accounts" "$AGENT_DIR/skills/preset-settings" "$AGENT_DIR/skills/herdr" "$AGENT_DIR/skills/herdr-pi-reference" "$AGENT_DIR/git/github.com/algal/pi-openai-server-compaction"
 }
 
 if [[ ${#REMOVE_ITEMS[@]} -gt 0 ]]; then

@@ -40,17 +40,6 @@ export const COMPONENTS = [
 		summary: "双击 Esc 清空空闲输入框草稿",
 	},
 	{
-		id: "herdr",
-		group: "extensions",
-		extPath: "herdr",
-		kind: "dir",
-		bundle: true,
-		package: "npm:@ogulcancelik/pi-herdr",
-		skills: ["herdr", "herdr-pi-reference"],
-		summary: "Herdr 集成（扩展 + pi-herdr 包 + 2 个 skills）",
-		details: "套装包含: extensions/herdr + npm:@ogulcancelik/pi-herdr + skills/herdr + skills/herdr-pi-reference",
-	},
-	{
 		id: "inline-chart",
 		group: "extensions",
 		extPath: "inline-chart",
@@ -159,8 +148,9 @@ export const MANAGED_PACKAGE_SOURCES = new Set(
 export const LATEST_PACKAGE_SOURCES = COMPONENTS.filter((c) => c.updateLatest).map(
 	(c) => c.package,
 );
-// Settings keys of retired components; every install drops them.
+// Settings keys and packages of retired components; every install drops them.
 export const RETIRED_SETTINGS_KEYS = ["subagents"];
+export const RETIRED_PACKAGE_SOURCES = new Set(["npm:@ogulcancelik/pi-herdr"]);
 
 function getPackageSource(entry) {
 	if (typeof entry === "string") return entry;
@@ -447,7 +437,12 @@ export function mergeSettings(sourceSettings, currentSettings, plan) {
 		}
 	}
 
-	const currentPackages = Array.isArray(currentSettings?.packages) ? currentSettings.packages : [];
+	const currentPackages = (Array.isArray(currentSettings?.packages) ? currentSettings.packages : []).filter(
+		(entry) => {
+			const src = getPackageSource(entry);
+			return !src || !RETIRED_PACKAGE_SOURCES.has(src);
+		},
+	);
 	const installPkgSources = plan.install
 		.map((id) => COMPONENT_MAP.get(id)?.package)
 		.filter(Boolean);
@@ -531,7 +526,7 @@ export function formatHelp() {
   ./install.sh                                   # 交互式空格多选
   ./install.sh --only memory,btw,esc-clear       # 仅安装这 3 个扩展（同步模式）
   ./install.sh --add inline-chart,subagents      # 增量追加，不动其他已装插件
-  ./install.sh --all --exclude herdr,pi-voice    # 全装但排除 herdr 和 pi-voice
+  ./install.sh --all --exclude inline-chart,pi-voice  # 全装但排除 inline-chart 和 pi-voice
   ./install.sh --remove pi-emphasis              # 仅移除 pi-emphasis
 `;
 }

@@ -47,7 +47,7 @@ Every 10 minutes of a task's run time (counted from its start, also for a promot
 ### Lifecycle
 
 - Pressing Esc to abort a turn does not affect background tasks.
-- `/new`, `/resume`, `/fork`, `/reload`, and quitting kill the session's running tasks (whole process groups) and mark them `stopped`. Pi also kills tracked process groups when it exits. Tasks never outlive the Pi process; use Herdr or tmux for that.
+- `/new`, `/resume`, `/fork`, `/reload`, and quitting kill the session's running tasks (whole process groups) and mark them `stopped`. Pi also kills tracked process groups when it exits. Tasks never outlive the Pi process; use tmux for that.
 - Tool-call permission hooks that only inspect `bash` do not see `background_task` commands.
 
 ## `bash` takeover

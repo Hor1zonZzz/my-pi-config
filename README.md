@@ -6,11 +6,9 @@ English | [中文文档](README.zh-CN.md)
 
 ## Included
 
-- `settings.json` — the default thinking level, theme, and installable Pi packages (no default model: the installer keeps the one already chosen locally), including the Herdr tool integration, Pi Voice (local speech-to-text with a recording shortcut and the `transcribe_file` tool), [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider) (registers CLIProxyAPI models; configure it with `/login cliproxyapi`). MCP support is built into Pi 0.99.0 and later; the separate MCP adapter is no longer included.
+- `settings.json` — the default thinking level, theme, and installable Pi packages (no default model: the installer keeps the one already chosen locally), including Pi Voice (local speech-to-text with a recording shortcut and the `transcribe_file` tool) and [`pi-cliproxyapi-provider`](https://www.npmjs.com/package/@router-for-me/pi-cliproxyapi-provider) (registers CLIProxyAPI models; configure it with `/login cliproxyapi`). MCP support is built into Pi 0.99.0 and later; the separate MCP adapter is no longer included.
 - `extensions/` — local extensions
 - `prompts/` — local general-purpose prompt templates, including `/understand` and `/explore-understand` for manually controlled requirement alignment
-- `skills/` — remote-managed skill caches; Herdr is refreshed from its upstream
-  Git repository during installation
 - `install.sh` + `install-cli.mjs` — interactive multi-select and CLI-driven backup/installer into `~/.pi/agent`
 
 ## Reply styling
@@ -22,7 +20,6 @@ English | [中文文档](README.zh-CN.md)
 - `questionnaire.ts` — Pi's official interactive multi-question tool example
 - `notify.ts` — terminal notification after the full run settles (`agent_settled`)
 - `esc-clear/` — pressing Escape twice within 500 ms clears a draft in the idle input editor; the editor's undo (`ctrl+-`) restores it. Escape keeps its other jobs: aborting a run, closing autocomplete and selectors, and Pi's own double Escape on an empty editor
-- `herdr/` — owns the local Herdr integration checker, asynchronous `herdr_agent prompt` monitor, and `herdr-pi-reference` skill source; it keeps explicit `wait: false` calls non-blocking and injects session-scoped completion follow-ups
 - `background-task/` — gives each session a scratchpad under `~/.pi/agent/scratchpad/<session-id>/` and adds `background_task` (long shell commands/servers with exit reports and 10-minute check reminders), `monitor` (watch scripts whose filtered stdout lines arrive as batched events, with a 5-minute silent reminder), unified `wait` (parks waiting for the next `bg-N` completion or `mon-N` event/reminder/end, waking immediately on a matching report, queued notification, new user steering message, or a 4m30s progress window), and `task_stop` (stops any running `bg-N` or `mon-N` by ID, including backgrounded `grep` searches without a PGID); in TUI and RPC sessions it also takes over `bash` and `grep` so a call still running after 3 seconds (`PI_BASH_BACKGROUND_AFTER_MS`, `0` disables) or when a new user steering message arrives moves to the background without being stopped; `/bg` and the focusable `bg`/`mon` footer entries list, stop, or show the output of tasks and monitors ([details](extensions/background-task/README.md))
 - `memory/` — per-project memory with a compact index frozen at session start. The `memory` tool reads and edits notes under `/memories` and searches past project sessions. A detached Dream worker reviews recent sessions, saves preferences, corrections, decisions and safety constraints immediately, and waits for a second session before adding ordinary experience. `/memory` manages notes, switches, dreams and call history ([details](extensions/memory/README.md)).
 - `schedule-task/` — session-scoped scheduled inspections and one-shot reminders aligned with Claude Code's `/loop` and `CronCreate`/`CronList`/`CronDelete`: `cron_create`, `cron_list`, `cron_delete`, `/loop <when> <prompt>` (`5m …`, `every weekday at 9 …`, `每天 9 点 …`), and `/cron`, a task manager in Pi's own selector style (keyboard and mouse) that shows each task's latest results (✓ ✗) and adds a task from one sentence, with a quiet clickable line below the editor ([details](extensions/schedule-task/README.md))
@@ -46,8 +43,8 @@ cd my-pi-config
 Running `./install.sh` in an interactive terminal opens a space-to-toggle multi-select menu (starting with nothing checked, marking already-installed items, and bundling tightly coupled components together):
 
 - **Bundled components**:
-  - `herdr` — `extensions/herdr/`, `npm:@ogulcancelik/pi-herdr`, and the `herdr` + `herdr-pi-reference` skills
   - `inline-chart` — `extensions/inline-chart/` and the Rust `inline-chart-engine` binary
+  - `subagents` — `extensions/subagents/`, `git:github.com/badlogic/pi-subagent`, and the `bin/subagent` CLI symlink
 - **Standalone components**: each remaining local extension (`background-task`, `btw`, `codex-statusline`, `esc-clear`, `memory`, `notify`, `questionnaire`, `schedule-task`, `tps`), external package (`pi-annotate`, `pi-voice`, `pi-cliproxyapi-provider`, `pi-emphasis`), and prompt (`understand`, `explore-understand`) can be selected individually.
 - **TUI shortcuts**: `↑`/`↓` or `j`/`k` to move, `Space` to toggle, `a` to select/clear all, `i` to load currently installed items, `Enter` to confirm (asks before removing any currently installed item), `q`/`Esc` to cancel.
 
@@ -58,7 +55,7 @@ CLI flags are supported for non-interactive or scripted installs (running `./ins
 ./install.sh --all                                # Install everything (sync mode)
 ./install.sh --only memory,btw,esc-clear          # Sync to only these items (unselected repo items are backed up and removed)
 ./install.sh --add inline-chart,subagents        # Incrementally install/update without touching other installed items
-./install.sh --all --exclude herdr,pi-voice       # Install all except excluded items
+./install.sh --all --exclude inline-chart,pi-voice # Install all except excluded items
 ./install.sh --remove pi-emphasis                 # Remove only the specified repo-managed items (after backup)
 ```
 
@@ -68,13 +65,7 @@ The installer creates a timestamped backup under `~/.pi/agent/backups/` before
 replacing or removing managed files. It keeps every local `settings.json` key this repository does not set (such as `defaultTools` or `codemode`), including Pi's runtime `deviceId` for ChatGPT login, the locally chosen
 default provider and model (which this repository does not set), any user-added third-party entries in `settings.json.packages`,
 and leaves the credential vaults of the retired `/codex-accounts` extension untouched. It sets no model overrides and
-never modifies the local `models.json`. When `herdr` is selected, it refreshes the Herdr skill from upstream `master`, installs it
-to `~/.pi/agent/skills/herdr/`, and installs the Herdr-owned `herdr-pi-reference`
-skill to `~/.pi/agent/skills/herdr-pi-reference/`; an existing Herdr cache is
-used when the remote is temporarily unavailable. When Pi starts inside Herdr,
-the local integration checker warns if Herdr's Pi integration is missing or
-outdated; it never installs or updates the Herdr-managed integration
-automatically. In every mode (sync, add, and remove), the installer also backs up and removes the
+never modifies the local `models.json`. In every mode (sync, add, and remove), the installer also backs up and removes the
 retired `extensions/plan-mode/`, `extensions/code-mode/`, `extensions/hairline/`,
 `extensions/codex-fast-toggle/`, `extensions/codex-server-compaction/`, and
 `extensions/codex-accounts/`, the former global `codex-fast.json` state file, and the retired external
@@ -105,8 +96,7 @@ Package dependencies declared in `settings.json` are installed by Pi on startup.
 ## Security
 
 This repository intentionally excludes credentials, sessions, MCP configuration,
-trust decisions, caches, history, `node_modules`, and Herdr-managed integration
-files. Never commit `~/.pi/agent/auth.json` or the raw local `models.json`.
+trust decisions, caches, history, and `node_modules`. Never commit `~/.pi/agent/auth.json` or the raw local `models.json`.
 
 ## Attribution and licenses
 
